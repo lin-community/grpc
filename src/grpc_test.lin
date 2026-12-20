@@ -577,6 +577,25 @@ fun TestHttp2PseudoHeaderValidation(t: ^testing.Test) {
 		.Err(.ProtocolError(_)) => {}
 		_ => t.Fail("expected response pseudo-header in request to be rejected")
 	}
+	// Uppercase header field names violate RFC 9113 §8.2 and must be rejected (regular, pseudo, trailers).
+	let upperRegular: List[HpackHeader] = [HpackHeader.New(":method", "POST"), HpackHeader.New("Content-Type", "application/grpc"), HpackHeader.New("X-Trace-Id", "abc")]
+	match ValidateH2Headers(upperRegular, false, false) {
+		.Err(.ProtocolError(msg)) => {
+			t.Assert(msg.Contains("uppercase"))
+			t.Assert(msg.Contains("lowercase"))
+		}
+		_ => t.Fail("expected uppercase regular header name to be rejected")
+	}
+	let upperPseudo: List[HpackHeader] = [HpackHeader.New(":Method", "POST")]
+	match ValidateH2Headers(upperPseudo, false, false) {
+		.Err(.ProtocolError(msg)) => t.Assert(msg.Contains("uppercase"))
+		_ => t.Fail("expected uppercase pseudo-header name to be rejected")
+	}
+	let upperTrailer: List[HpackHeader] = [HpackHeader.New("X-Trailer", "v")]
+	match ValidateH2Headers(upperTrailer, true, true) {
+		.Err(.ProtocolError(msg)) => t.Assert(msg.Contains("uppercase"))
+		_ => t.Fail("expected uppercase trailer name to be rejected")
+	}
 }
 
 @Test
@@ -654,6 +673,135 @@ fun TestHttp2LoopbackRejectsDuplicatePseudoHeaders(t: ^testing.Test) {
 	let rejected = serverTask.Join()
 	t.Assert(rejected)
 	client.conn.Close()
+}
+
+@When(BuildTarget.HAS_NET)
+@Test
+fun TestHttp2LoopbackRejectsUppercaseHeaderNames(t: ^testing.Test) {
+	var srv = match H2Server.Bind("127.0.0.1", 0) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail(e.Message())
+			return
+		}
+	}
+	defer {
+		srv.Close()
+	}
+	let port = srv.Port()
+	let serverTask = spawn {
+		match srv.ServeOne((_: H2Request) => H2Response.New(200, [], [], [])) {
+			.Err(.ProtocolError(_)) => true
+			_ => false
+		}
+	}
+	var client = match H2Client.Connect("127.0.0.1", port) {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail(e.Message())
+			return
+		}
+	}
+	client.SetReadTimeoutMs(2000)
+	client.SetWriteTimeoutMs(2000)
+
+	// Encode path: outgoing uppercase header name must be rejected before any bytes are written.
+	let upperHeaders: List[HpackHeader] = [HpackHeader.New(":method", "POST"), HpackHeader.New(":scheme", "http"), HpackHeader.New(":path", "/upper"), HpackHeader.New(":authority", "localhost"), HpackHeader.New("X-Bad-Header", "v")]
+	match client.conn.SendHeaders(1u32, upperHeaders, true) {
+		.Err(.ProtocolError(msg)) => t.Assert(msg.Contains("uppercase"))
+		.Ok(_) => t.Fail("expected outgoing uppercase header name to be rejected")
+		.Err(e) => t.Fail("expected ProtocolError, got: " + e.Message())
+	}
+
+	// Decode path: a peer that bypasses sender validation sends a raw HPACK block with an uppercase name.
+	var enc = HpackEncoder.New()
+	let rawBlock = enc.Encode([HpackHeader.New(":method", "POST"), HpackHeader.New(":scheme", "http"), HpackHeader.New(":path", "/RawUpper"), HpackHeader.New(":authority", "localhost"), HpackHeader.New("Content-Type", "application/grpc")])
+	match client.conn.SendFrame(H2Frame.Headers(1u32, rawBlock, true, true)) {
+		.Ok(_) => {}
+		.Err(e) => t.Fail("sending raw uppercase header block failed: " + e.Message())
+	}
+	let rejected = serverTask.Join()
+	t.Assert(rejected)
+	client.conn.Close()
+}
+
+@When(BuildTarget.HAS_NET)
+@Test
+fun TestHttp2InitialHeadersCleanedOnStreamClose(t: ^testing.Test) {
+	var srv = match H2Server.Bind("127.0.0.1", 0) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail(e.Message())
+			return
+		}
+	}
+	defer {
+		srv.Close()
+	}
+	let port = srv.Port()
+	let serverTask = spawn {
+		_ = srv.ServeOne((req: H2Request) => {
+			let hdrs: List[HpackHeader] = [HpackHeader.New("x-path", req.path)]
+			H2Response.New(200, hdrs, StringToBytes("ok"), [])
+		})
+	}
+	var client = match H2Client.Connect("127.0.0.1", port) {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail(e.Message())
+			return
+		}
+	}
+	client.SetReadTimeoutMs(2000)
+	client.SetWriteTimeoutMs(2000)
+
+	// Open/close many sequential streams and verify per-stream initial-header tracking is cleared
+	// after each stream reaches the closed state (no unbounded map growth or stale entries).
+	t.Equal(client.conn.initialHeadersSeen.Len(), 0)
+	let streamCount: I64 = 64
+	var i: I64 = 0
+	for i < streamCount {
+		let resp = match client.Request("POST", "/cleanup/" + I64ToString(i), [], StringToBytes("payload")) {
+			.Ok(r) => r
+			.Err(e) => {
+				t.Fail("request " + I64ToString(i) + " failed: " + e.Message())
+				client.conn.Close()
+				serverTask.Join()
+				return
+			}
+		}
+		t.Equal(resp.status, 200)
+		t.Equal(client.conn.initialHeadersSeen.Len(), 0)
+		i += 1
+	}
+	t.Equal(client.conn.initialHeadersSeen.Len(), 0)
+
+	// A locally reset stream must also drop its per-stream initial-header flag immediately.
+	let s1 = match client.StartRequest("POST", "/reset/1", [], StringToBytes("payload")) {
+		.Ok(id) => id
+		.Err(e) => {
+			t.Fail("StartRequest failed: " + e.Message())
+			client.conn.Close()
+			serverTask.Join()
+			return
+		}
+	}
+	match client.conn.ReadEvent() {
+		.Ok(.Headers(sid, _, endStream)) => {
+			t.Equal(sid, s1)
+			t.Assert(!endStream)
+			t.Equal(client.conn.initialHeadersSeen.Len(), 1)
+		}
+		_ => {
+			t.Fail("expected initial non-END_STREAM response headers for reset stream")
+		}
+	}
+	match client.conn.SendRstStream(s1, .Cancel) {
+		.Ok(_) => t.Equal(client.conn.initialHeadersSeen.Len(), 0)
+		.Err(e) => t.Fail("SendRstStream failed: " + e.Message())
+	}
+	client.Close()
+	serverTask.Join()
 }
 
 // ============================================================================

@@ -1047,16 +1047,47 @@ pub struct H2Request {
 	pub trailers: List[HpackHeader]
 }
 
-/// Validates HTTP/2 pseudo-header rules (RFC 9113 §8.3): pseudo-headers must precede regular
-/// headers, no pseudo-header name may repeat, `isResponse` restricts the set to `:status`, and
-/// trailers must not contain any pseudo-header fields. Returns `.Err(.ProtocolError(_))` on malformed blocks.
+/// Returns `true` when `s` contains an ASCII uppercase letter (`A`..`Z`).
+fun HasUppercaseAscii(s: String) -> Bool {
+	var i: I64 = 0
+	for i < s.Len() {
+		let b = s.ByteAt(i)
+		if b >= b'A' && b <= b'Z' { return true }
+		i += 1
+	}
+	false
+}
+
+/// Validates a single HTTP/2 header field name: non-empty and lowercase-only per RFC 9113 §8.2.
+fun ValidateH2HeaderName(name: String) -> Unit ! H2Error {
+	if name.Len() == 0 { return .Err(.ProtocolError("empty header field name")) }
+	if HasUppercaseAscii(name) {
+		return .Err(.ProtocolError("header field name " + name + " contains uppercase characters (must be lowercase)"))
+	}
+	.Ok(.())
+}
+
+/// Validates that every HTTP/2 header field name is non-empty and lowercase-only (RFC 9113 §8.2).
+fun ValidateH2HeaderNames(headers: List[HpackHeader]) -> Unit ! H2Error {
+	var i: I64 = 0
+	for i < headers.Len() {
+		_ = try ValidateH2HeaderName(headers[i].name)
+		i += 1
+	}
+	.Ok(.())
+}
+
+/// Validates HTTP/2 header field names and pseudo-header rules (RFC 9113 §8.2, §8.3): field names
+/// must be non-empty lowercase, pseudo-headers must precede regular headers, no pseudo-header name
+/// may repeat, `isResponse` restricts the set to `:status`, and trailers must not contain any
+/// pseudo-header fields. Returns `.Err(.ProtocolError(_))` on malformed blocks.
 pub fun ValidateH2Headers(headers: List[HpackHeader], isResponse: Bool, isTrailers: Bool) -> Unit ! H2Error {
 	let seenPseudo: Map[String, Bool] = [:]
 	var sawRegular = false
 	var i: I64 = 0
 	for i < headers.Len() {
 		let name = headers[i].name
-		if name.Len() == 0 { return .Err(.ProtocolError("empty header field name")) }
+		_ = try ValidateH2HeaderName(name)
 		if name.ByteAt(0) == b':' {
 			if isTrailers {
 				return .Err(.ProtocolError("pseudo-header field " + name + " is not allowed in trailers"))

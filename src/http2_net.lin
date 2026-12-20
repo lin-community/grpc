@@ -235,6 +235,7 @@ def H2Conn {
 			.Closed => {
 				self.streamStates.Set(streamId, .Closed)
 				self.flow.RemoveStream(streamId)
+				_ = self.initialHeadersSeen.Delete(streamId)
 			}
 			_ => {
 				self.streamStates.Set(streamId, state)
@@ -248,6 +249,7 @@ def H2Conn {
 		if streamId == 0u32 {
 			return .Err(.ProtocolError("HEADERS cannot be sent on stream 0"))
 		}
+		_ = try ValidateH2HeaderNames(headers)
 		let curState = self.GetStreamState(streamId)
 		let nextState = try curState.OnSendHeaders(endStream)
 		self.flow.EnsureStream(streamId)
