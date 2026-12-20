@@ -631,9 +631,7 @@ fun TestHttp2LoopbackLargeFlowControlAndMultiplexing(t: ^testing.Test) {
 	let port = srv.Port()
 
 	let serverTask = spawn {
-
 		_ = srv.ServeOne((req: H2Request) => {
-
 			let hdrs: List[HpackHeader] = [HpackHeader.New("content-type", "application/octet-stream"), HpackHeader.New("x-echo-path", req.path)]
 			let trailers: List[HpackHeader] = [HpackHeader.New("x-body-len", I64ToString(req.body.Len()))]
 			H2Response.New(200, hdrs, req.body, trailers)
@@ -641,7 +639,6 @@ fun TestHttp2LoopbackLargeFlowControlAndMultiplexing(t: ^testing.Test) {
 	}
 
 	var client = match H2Client.Connect("127.0.0.1", port) {
-
 		.Ok(c) => c
 		.Err(e) => {
 			t.Fail(e.Message())
@@ -759,12 +756,10 @@ fun TestGrpcLoopbackUnaryStreamingErrorsAndMultiplexing(t: ^testing.Test) {
 	srv.RegisterUnary("/demo.Greeter/Lookup", (_: GrpcRequest) => { GrpcResponse.Error(.NotFound, "user 你好 not found") })
 
 	let serverTask = spawn {
-
 		_ = srv.ServeOne()
 	}
 
 	var client = match GrpcClient.Connect("127.0.0.1", port) {
-
 		.Ok(c) => c
 		.Err(e) => {
 			t.Fail(e.Format())
@@ -914,11 +909,8 @@ fun TestHttp2LoopbackLargeHeadersContinuationAndPing(t: ^testing.Test) {
 	let port = srv.Port()
 
 	let serverTask = spawn {
-
 		_ = srv.ServeOne((req: H2Request) => {
-
 			let bigVal = match req.GetHeader("x-big-blob") {
-
 				.Some(v) => v
 				.None => ""
 			}
@@ -928,7 +920,6 @@ fun TestHttp2LoopbackLargeHeadersContinuationAndPing(t: ^testing.Test) {
 	}
 
 	var client = match H2Client.Connect("127.0.0.1", port) {
-
 		.Ok(c) => c
 		.Err(e) => {
 			t.Fail(e.Message())

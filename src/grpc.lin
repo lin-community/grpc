@@ -854,7 +854,6 @@ pub fun ParseGrpcResponseFromH2(h2Resp: H2Response, maxMessageSize: I64) -> Grpc
 	}
 
 	let msg = match h2Resp.GetTrailer("grpc-message") {
-
 		.Some(rawMsg) => PercentDecodeGrpcMessage(rawMsg)
 		.None => ""
 	}

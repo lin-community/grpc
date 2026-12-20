@@ -534,8 +534,10 @@ def HuffmanCodec {
 	}
 }
 
+// Thread-safe lazy singleton for Huffman codec tables/trie, initialized once on first use.
+let HPACK_HUFFMAN_CACHE: Mutex[?HuffmanCodec] = Mutex[?HuffmanCodec].New(Option[HuffmanCodec].None)
+
 /// Returns the shared Huffman codec singleton, initializing its tables on first use.
-/// WORKAROUND(lin): module-level `let` placed at EOF; `lin fmt` mis-associates doc comments declared after a global let.
 fun GetHuffmanCodec() -> HuffmanCodec {
 	if let .Some(c) = HPACK_HUFFMAN_CACHE.Get() {
 		return c
@@ -1004,7 +1006,3 @@ def HpackDecoder {
 		.Ok(out)
 	}
 }
-
-// Thread-safe lazy singleton for Huffman codec tables/trie, initialized once on first use.
-// Declared at EOF to avoid lin fmt doc-comment re-association after module-level let.
-let HPACK_HUFFMAN_CACHE: Mutex[?HuffmanCodec] = Mutex[?HuffmanCodec].New(Option[HuffmanCodec].None)
