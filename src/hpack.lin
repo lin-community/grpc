@@ -84,6 +84,15 @@ pub fun StringToBytes(s: String) -> List[U8] {
 	out
 }
 
+/// Appends raw bytes of `s` into `buf`.
+pub fun AppendStringBytes(buf: List[U8], s: String) {
+	var i: I64 = 0
+	for i < s.Len() {
+		buf.Push(s.ByteAt(i))
+		i += 1
+	}
+}
+
 /// Converts a `List[U8]` of raw bytes into a `String`.
 pub fun BytesToString(data: List[U8]) -> String {
 	let sb = StringBuilder.New()
@@ -109,86 +118,109 @@ fun BytesRangeToString(data: List[U8], start: I64, end: I64) -> String {
 // RFC 7541 Appendix A: Static Table (1..61)
 // ============================================================================
 
-/// Looks up a 1-based entry in the RFC 7541 Appendix A static table (`1..=61`).
-pub fun StaticTableGet(index: I64) -> ?HpackHeader {
+fun StaticTableName(index: I64) -> String {
 	match index {
-		1 => .Some(HpackHeader.New(":authority", ""))
-		2 => .Some(HpackHeader.New(":method", "GET"))
-		3 => .Some(HpackHeader.New(":method", "POST"))
-		4 => .Some(HpackHeader.New(":path", "/"))
-		5 => .Some(HpackHeader.New(":path", "/index.html"))
-		6 => .Some(HpackHeader.New(":scheme", "http"))
-		7 => .Some(HpackHeader.New(":scheme", "https"))
-		8 => .Some(HpackHeader.New(":status", "200"))
-		9 => .Some(HpackHeader.New(":status", "204"))
-		10 => .Some(HpackHeader.New(":status", "206"))
-		11 => .Some(HpackHeader.New(":status", "304"))
-		12 => .Some(HpackHeader.New(":status", "400"))
-		13 => .Some(HpackHeader.New(":status", "404"))
-		14 => .Some(HpackHeader.New(":status", "500"))
-		15 => .Some(HpackHeader.New("accept-charset", ""))
-		16 => .Some(HpackHeader.New("accept-encoding", "gzip, deflate"))
-		17 => .Some(HpackHeader.New("accept-language", ""))
-		18 => .Some(HpackHeader.New("accept-ranges", ""))
-		19 => .Some(HpackHeader.New("accept", ""))
-		20 => .Some(HpackHeader.New("access-control-allow-origin", ""))
-		21 => .Some(HpackHeader.New("age", ""))
-		22 => .Some(HpackHeader.New("allow", ""))
-		23 => .Some(HpackHeader.New("authorization", ""))
-		24 => .Some(HpackHeader.New("cache-control", ""))
-		25 => .Some(HpackHeader.New("content-disposition", ""))
-		26 => .Some(HpackHeader.New("content-encoding", ""))
-		27 => .Some(HpackHeader.New("content-language", ""))
-		28 => .Some(HpackHeader.New("content-length", ""))
-		29 => .Some(HpackHeader.New("content-location", ""))
-		30 => .Some(HpackHeader.New("content-range", ""))
-		31 => .Some(HpackHeader.New("content-type", ""))
-		32 => .Some(HpackHeader.New("cookie", ""))
-		33 => .Some(HpackHeader.New("date", ""))
-		34 => .Some(HpackHeader.New("etag", ""))
-		35 => .Some(HpackHeader.New("expect", ""))
-		36 => .Some(HpackHeader.New("expires", ""))
-		37 => .Some(HpackHeader.New("from", ""))
-		38 => .Some(HpackHeader.New("host", ""))
-		39 => .Some(HpackHeader.New("if-match", ""))
-		40 => .Some(HpackHeader.New("if-modified-since", ""))
-		41 => .Some(HpackHeader.New("if-none-match", ""))
-		42 => .Some(HpackHeader.New("if-range", ""))
-		43 => .Some(HpackHeader.New("if-unmodified-since", ""))
-		44 => .Some(HpackHeader.New("last-modified", ""))
-		45 => .Some(HpackHeader.New("link", ""))
-		46 => .Some(HpackHeader.New("location", ""))
-		47 => .Some(HpackHeader.New("max-forwards", ""))
-		48 => .Some(HpackHeader.New("proxy-authenticate", ""))
-		49 => .Some(HpackHeader.New("proxy-authorization", ""))
-		50 => .Some(HpackHeader.New("range", ""))
-		51 => .Some(HpackHeader.New("referer", ""))
-		52 => .Some(HpackHeader.New("refresh", ""))
-		53 => .Some(HpackHeader.New("retry-after", ""))
-		54 => .Some(HpackHeader.New("server", ""))
-		55 => .Some(HpackHeader.New("set-cookie", ""))
-		56 => .Some(HpackHeader.New("strict-transport-security", ""))
-		57 => .Some(HpackHeader.New("transfer-encoding", ""))
-		58 => .Some(HpackHeader.New("user-agent", ""))
-		59 => .Some(HpackHeader.New("vary", ""))
-		60 => .Some(HpackHeader.New("via", ""))
-		61 => .Some(HpackHeader.New("www-authenticate", ""))
-		_ => .None
+		1 => ":authority"
+		2 => ":method"
+		3 => ":method"
+		4 => ":path"
+		5 => ":path"
+		6 => ":scheme"
+		7 => ":scheme"
+		8 => ":status"
+		9 => ":status"
+		10 => ":status"
+		11 => ":status"
+		12 => ":status"
+		13 => ":status"
+		14 => ":status"
+		15 => "accept-charset"
+		16 => "accept-encoding"
+		17 => "accept-language"
+		18 => "accept-ranges"
+		19 => "accept"
+		20 => "access-control-allow-origin"
+		21 => "age"
+		22 => "allow"
+		23 => "authorization"
+		24 => "cache-control"
+		25 => "content-disposition"
+		26 => "content-encoding"
+		27 => "content-language"
+		28 => "content-length"
+		29 => "content-location"
+		30 => "content-range"
+		31 => "content-type"
+		32 => "cookie"
+		33 => "date"
+		34 => "etag"
+		35 => "expect"
+		36 => "expires"
+		37 => "from"
+		38 => "host"
+		39 => "if-match"
+		40 => "if-modified-since"
+		41 => "if-none-match"
+		42 => "if-range"
+		43 => "if-unmodified-since"
+		44 => "last-modified"
+		45 => "link"
+		46 => "location"
+		47 => "max-forwards"
+		48 => "proxy-authenticate"
+		49 => "proxy-authorization"
+		50 => "range"
+		51 => "referer"
+		52 => "refresh"
+		53 => "retry-after"
+		54 => "server"
+		55 => "set-cookie"
+		56 => "strict-transport-security"
+		57 => "transfer-encoding"
+		58 => "user-agent"
+		59 => "vary"
+		60 => "via"
+		61 => "www-authenticate"
+		_ => ""
 	}
 }
 
+fun StaticTableValue(index: I64) -> String {
+	match index {
+		2 => "GET"
+		3 => "POST"
+		4 => "/"
+		5 => "/index.html"
+		6 => "http"
+		7 => "https"
+		8 => "200"
+		9 => "204"
+		10 => "206"
+		11 => "304"
+		12 => "400"
+		13 => "404"
+		14 => "500"
+		16 => "gzip, deflate"
+		_ => ""
+	}
+}
+
+/// Looks up a 1-based entry in the RFC 7541 Appendix A static table (`1..=61`).
+pub fun StaticTableGet(index: I64) -> ?HpackHeader {
+	if index < 1 || index > HPACK_STATIC_TABLE_LEN { return .None }
+	.Some(HpackHeader.New(StaticTableName(index), StaticTableValue(index)))
+}
+
 /// Searches the static table for `(name, value)`, returning `(index, exactNameAndValueMatch)`.
-/// Returns `(0, false)` if not present.
+/// Returns `(0, false)` if not present. Performs no `HpackHeader` allocations.
 pub fun StaticTableSearch(name: String, value: String) -> struct(I64, Bool) {
 	var nameIdx: I64 = 0
 	var i: I64 = 1
 	for i <= HPACK_STATIC_TABLE_LEN {
-		if let .Some(h) = StaticTableGet(i) {
-			if h.name == name {
-				if h.value == value { return .(i, true) }
-				if nameIdx == 0 {
-					nameIdx = i
-				}
+		if StaticTableName(i) == name {
+			if StaticTableValue(i) == value { return .(i, true) }
+			if nameIdx == 0 {
+				nameIdx = i
 			}
 		}
 		i += 1
@@ -267,10 +299,23 @@ struct HuffmanNode {
 	sym: I64
 }
 
+struct HuffDecodeEntry {
+	sym: I64
+	bits: I64
+	node: I64
+}
+
 struct HuffmanCodec {
 	codes: List[U32]
 	lens: List[I64]
 	trie: List[HuffmanNode]
+	root: List[HuffDecodeEntry]
+}
+
+fun LowBitMask(bits: I64) -> U64 {
+	if bits <= 0 { return 0u64 }
+	if bits >= 64 { return 0xFFFFFFFFFFFFFFFFu64 }
+	(1u64 << bits as U64) - 1u64
 }
 
 def HuffmanCodec {
@@ -312,7 +357,82 @@ def HuffmanCodec {
 			trie[nodeIdx] = HuffmanNode{ left: leaf.left; right: leaf.right; sym: sym }
 			sym += 1
 		}
-		HuffmanCodec{ codes: codes; lens: lens; trie: trie }
+		// Build 256-entry first-byte lookup table: complete symbols <= 8 bits resolve in one lookup;
+		// prefixes requiring > 8 bits transition to the trie node at depth 8 (-1); invalid = -2.
+		let root: List[HuffDecodeEntry] = []
+		var w: I64 = 0
+		for w < 256 {
+			var node = 0
+			var depth: I64 = 0
+			var entrySym: I64 = -2
+			var entryBits: I64 = 0
+			var entryNode: I64 = -1
+			var b = 7
+			for b >= 0 {
+				let bit = w >> b & 1
+				node = if bit == 0 { trie[node].left } else { trie[node].right }
+				depth += 1
+				if node < 0 {
+					entrySym = -2
+					break
+				}
+				let s = trie[node].sym
+				if s >= 0 {
+					entrySym = s
+					entryBits = depth
+					break
+				}
+				if depth == 8 {
+					entrySym = -1
+					entryBits = 8
+					entryNode = node
+				}
+				b -= 1
+			}
+			root.Push(HuffDecodeEntry{ sym: entrySym; bits: entryBits; node: entryNode })
+			w += 1
+		}
+		HuffmanCodec{
+			codes: codes
+			lens: lens
+			trie: trie
+			root: root
+		}
+	}
+
+	/// Returns the Huffman-encoded byte length of `s` without allocating an intermediate byte list.
+	fun EncodedStringLen(self, s: String) -> I64 {
+		var totalBits: I64 = 0
+		var i: I64 = 0
+		for i < s.Len() {
+			totalBits += self.lens[s.ByteAt(i) as I64]
+			i += 1
+		}
+		(totalBits + 7) / 8
+	}
+
+	/// Appends Huffman-encoded bytes of `s` directly into `out` (no intermediate buffer allocation).
+	fun EncodeStringBytesInto(self, out: List[U8], s: String) {
+		var acc: U64 = 0u64
+		var accBits: I64 = 0
+		var i: I64 = 0
+		for i < s.Len() {
+			let idx = s.ByteAt(i) as I64
+			let code = self.codes[idx] as U64
+			let nbits = self.lens[idx]
+			acc = acc << nbits as U64 | code
+			accBits += nbits
+			for accBits >= 8 {
+				accBits -= 8
+				out.Push((acc >> accBits as U64 & 0xFFu64) as U8)
+			}
+			i += 1
+		}
+		if accBits > 0 {
+			let padBits = 8 - accBits
+			let padMask = (1u64 << padBits as U64) - 1u64
+			out.Push(((acc << padBits as U64 | padMask) & 0xFFu64) as U8)
+		}
 	}
 
 	fun EncodedLen(self, data: List[U8]) -> I64 {
@@ -352,33 +472,58 @@ def HuffmanCodec {
 
 	fun DecodeRange(self, data: List[U8], start: I64, end: I64) -> List[U8] ! HpackError {
 		let out: List[U8] = []
+		var pos = start
+		var bitBuf: U64 = 0u64
+		var bitCount: I64 = 0
 		var nodeIdx: I64 = 0
 		var bitsSinceRoot: I64 = 0
 		var allOnesSinceRoot = true
-		var i = start
-		for i < end {
-			let byteVal = data[i] as I64
-			var shift: I64 = 7
-			for shift >= 0 {
-				let bit = byteVal >> shift & 1
-				bitsSinceRoot += 1
-				if bit == 0 {
-					allOnesSinceRoot = false
-					nodeIdx = self.trie[nodeIdx].left
-				} else {
-					nodeIdx = self.trie[nodeIdx].right
-				}
-				if nodeIdx < 0 { return .Err(.InvalidHuffmanEos) }
-				let sym = self.trie[nodeIdx].sym
-				if sym >= 0 {
-					out.Push(sym as U8)
-					nodeIdx = 0
+		for {
+			for bitCount <= 56 && pos < end {
+				bitBuf = bitBuf << 8 as U64 | data[pos] as U64
+				bitCount += 8
+				pos += 1
+			}
+			if bitCount == 0 { break }
+			if nodeIdx == 0 && bitCount >= 8 {
+				let w = (bitBuf >> (bitCount - 8) as U64 & 0xFFu64) as I64
+				let ent = self.root[w]
+				if ent.sym >= 0 {
+					bitCount -= ent.bits
+					bitBuf = bitBuf & LowBitMask(bitCount)
+					out.Push(ent.sym as U8)
 					bitsSinceRoot = 0
 					allOnesSinceRoot = true
+					continue
+				} else if ent.sym == -1 {
+					bitCount -= 8
+					bitBuf = bitBuf & LowBitMask(bitCount)
+					nodeIdx = ent.node
+					bitsSinceRoot = 8
+					allOnesSinceRoot = w == 255
+					continue
+				} else {
+					return .Err(.InvalidHuffmanEos)
 				}
-				shift -= 1
 			}
-			i += 1
+			let bit = bitBuf >> (bitCount - 1) as U64 & 1u64
+			bitCount -= 1
+			bitBuf = bitBuf & LowBitMask(bitCount)
+			bitsSinceRoot += 1
+			if bit == 0u64 {
+				allOnesSinceRoot = false
+				nodeIdx = self.trie[nodeIdx].left
+			} else {
+				nodeIdx = self.trie[nodeIdx].right
+			}
+			if nodeIdx < 0 { return .Err(.InvalidHuffmanEos) }
+			let sym = self.trie[nodeIdx].sym
+			if sym >= 0 {
+				out.Push(sym as U8)
+				nodeIdx = 0
+				bitsSinceRoot = 0
+				allOnesSinceRoot = true
+			}
 		}
 		if nodeIdx != 0 {
 			if bitsSinceRoot > 7 || !allOnesSinceRoot {
@@ -389,21 +534,39 @@ def HuffmanCodec {
 	}
 }
 
+/// Returns the shared Huffman codec singleton, initializing its tables on first use.
+/// WORKAROUND(lin): module-level `let` placed at EOF; `lin fmt` mis-associates doc comments declared after a global let.
+fun GetHuffmanCodec() -> HuffmanCodec {
+	if let .Some(c) = HPACK_HUFFMAN_CACHE.Get() {
+		return c
+	}
+	let built = HuffmanCodec.New()
+	HPACK_HUFFMAN_CACHE.With((slot) => {
+		if let .None = *slot {
+			*slot = Option[HuffmanCodec].Some(built)
+		}
+	})
+	match HPACK_HUFFMAN_CACHE.Get() {
+		.Some(c) => c
+		.None => built
+	}
+}
+
 /// Encodes raw bytes using the RFC 7541 Appendix B canonical Huffman table.
 pub fun HuffmanEncode(data: List[U8]) -> List[U8] {
-	let codec = HuffmanCodec.New()
-	codec.EncodeBytes(data)
+	GetHuffmanCodec().EncodeBytes(data)
 }
 
 /// Encodes a string using the RFC 7541 Appendix B canonical Huffman table.
 pub fun HuffmanEncodeString(s: String) -> List[U8] {
-	HuffmanEncode(StringToBytes(s))
+	let out: List[U8] = []
+	GetHuffmanCodec().EncodeStringBytesInto(out, s)
+	out
 }
 
 /// Decodes RFC 7541 Appendix B Huffman-encoded bytes with strict EOS and padding validation.
 pub fun HuffmanDecode(data: List[U8]) -> List[U8] ! HpackError {
-	let codec = HuffmanCodec.New()
-	codec.DecodeRange(data, 0, data.Len())
+	GetHuffmanCodec().DecodeRange(data, 0, data.Len())
 }
 
 /// Decodes RFC 7541 Appendix B Huffman-encoded bytes into a `String`.
@@ -548,7 +711,7 @@ def HpackEncoder {
 		let clamped = if maxSize >= 0 { maxSize } else { 0 }
 		HpackEncoder{
 			table: DynamicTable.New(clamped)
-			huffman: HuffmanCodec.New()
+			huffman: GetHuffmanCodec()
 			useHuffman: true
 			pendingSizeUpdate: false
 			pendingMinSize: clamped
@@ -607,22 +770,16 @@ def HpackEncoder {
 	}
 
 	fun EncodeStringLiteral(self, buf: List[U8], s: String, allowHuffman: Bool) {
-		let raw = StringToBytes(s)
 		if allowHuffman {
-			let huffLen = self.huffman.EncodedLen(raw)
-			if huffLen <= raw.Len() {
-				let huffBytes = self.huffman.EncodeBytes(raw)
-				EncodePrefixInt(buf, 7, 0x80u8, huffBytes.Len())
-				for b in huffBytes {
-					buf.Push(b)
-				}
+			let huffLen = self.huffman.EncodedStringLen(s)
+			if huffLen <= s.Len() {
+				EncodePrefixInt(buf, 7, 0x80u8, huffLen)
+				self.huffman.EncodeStringBytesInto(buf, s)
 				return
 			}
 		}
-		EncodePrefixInt(buf, 7, 0x00u8, raw.Len())
-		for b in raw {
-			buf.Push(b)
-		}
+		EncodePrefixInt(buf, 7, 0x00u8, s.Len())
+		AppendStringBytes(buf, s)
 	}
 
 	fun LookupTable(self, name: String, value: String) -> struct(I64, Bool) {
@@ -632,6 +789,16 @@ def HpackEncoder {
 		if dt.1 { return dt }
 		if st.0 > 0 { return st }
 		dt
+	}
+
+	/// Emits a literal header field representation sharing the common prefix/name/value encoding path.
+
+	fun EmitLiteralHeader(self, buf: List[U8], name: String, value: String, idx: I64, prefixBits: I64, firstMask: U8, huffman: Bool) {
+		EncodePrefixInt(buf, prefixBits, firstMask, idx)
+		if idx == 0 {
+			self.EncodeStringLiteral(buf, name, huffman)
+		}
+		self.EncodeStringLiteral(buf, value, huffman)
 	}
 
 	/// Appends a single encoded header representation to `buf` using explicit indexing and Huffman settings.
@@ -647,11 +814,7 @@ def HpackEncoder {
 					EncodePrefixInt(buf, 7, 0x80u8, idx)
 					return
 				}
-				EncodePrefixInt(buf, 6, 0x40u8, idx)
-				if idx == 0 {
-					self.EncodeStringLiteral(buf, name, huffman)
-				}
-				self.EncodeStringLiteral(buf, value, huffman)
+				self.EmitLiteralHeader(buf, name, value, idx, 6, 0x40u8, huffman)
 				self.table.Insert(HpackHeader.New(name, value))
 			}
 			.WithoutIndexing => {
@@ -659,18 +822,10 @@ def HpackEncoder {
 					EncodePrefixInt(buf, 7, 0x80u8, idx)
 					return
 				}
-				EncodePrefixInt(buf, 4, 0x00u8, idx)
-				if idx == 0 {
-					self.EncodeStringLiteral(buf, name, huffman)
-				}
-				self.EncodeStringLiteral(buf, value, huffman)
+				self.EmitLiteralHeader(buf, name, value, idx, 4, 0x00u8, huffman)
 			}
 			.NeverIndexed => {
-				EncodePrefixInt(buf, 4, 0x10u8, idx)
-				if idx == 0 {
-					self.EncodeStringLiteral(buf, name, huffman)
-				}
-				self.EncodeStringLiteral(buf, value, huffman)
+				self.EmitLiteralHeader(buf, name, value, idx, 4, 0x10u8, huffman)
 			}
 		}
 	}
@@ -720,7 +875,7 @@ def HpackDecoder {
 		let clamped = if maxSize >= 0 { maxSize } else { 0 }
 		HpackDecoder{
 			table: DynamicTable.New(clamped)
-			huffman: HuffmanCodec.New()
+			huffman: GetHuffmanCodec()
 			protocolMaxTableSize: clamped
 		}
 	}
@@ -849,3 +1004,7 @@ def HpackDecoder {
 		.Ok(out)
 	}
 }
+
+// Thread-safe lazy singleton for Huffman codec tables/trie, initialized once on first use.
+// Declared at EOF to avoid lin fmt doc-comment re-association after module-level let.
+let HPACK_HUFFMAN_CACHE: Mutex[?HuffmanCodec] = Mutex[?HuffmanCodec].New(Option[HuffmanCodec].None)

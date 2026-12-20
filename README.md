@@ -68,6 +68,12 @@ fun Main() {
 }
 ```
 
+## Known Limitations
+
+- **Connect timeout**: `std.net.TcpStream.Connect` does not expose a connect-phase deadline; use `H2Conn.SetReadTimeoutMs`/`SetWriteTimeoutMs` or `H2Client.SetReadTimeoutMs`/`SetWriteTimeoutMs` for I/O timeouts.
+- **Multiplexed writes**: `H2Conn.SendData` waits synchronously for send-window availability when the peer window is exhausted, so concurrent streams on one connection serialize while waiting for `WINDOW_UPDATE`.
+- **Request buffering**: `H2Server.ServeConn` buffers each stream's request body before invoking the handler.
+
 ## Development & Verification
 
 ```bash

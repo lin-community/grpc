@@ -67,9 +67,7 @@ def GrpcClient {
 		self.defaultTimeoutNs = if timeoutNs > 0 { timeoutNs } else { 0 }
 	}
 
-	/// Executes a unary gRPC call on `path` with raw payload bytes and custom metadata.
-
-	pub fun Unary(var self, path: String, reqBytes: List[U8], metadata: Metadata) -> GrpcResponse ! GrpcError {
+	fun UnaryCallFull(var self, path: String, reqBytes: List[U8], metadata: Metadata) -> GrpcResponse ! GrpcError {
 		let extraHdrs = BuildGrpcRequestExtraHeaders(metadata, self.defaultTimeoutNs)
 		let framedBody = EncodeGrpcMessage(reqBytes)
 		let h2Resp = match self.h2.Request("POST", path, extraHdrs, framedBody) {
@@ -81,18 +79,16 @@ def GrpcClient {
 		ParseGrpcResponseFromH2(h2Resp, self.maxMessageSize)
 	}
 
+	/// Executes a unary gRPC call on `path` with raw payload bytes and custom metadata.
+
+	pub fun Unary(var self, path: String, reqBytes: List[U8], metadata: Metadata) -> GrpcResponse ! GrpcError {
+		self.UnaryCallFull(path, reqBytes, metadata)
+	}
+
 	/// Executes a server-streaming gRPC call on `path`, returning the full `GrpcResponse` (including `messages`, `headers`, and `trailers`).
 
 	pub fun ServerStreamFull(var self, path: String, reqBytes: List[U8], metadata: Metadata) -> GrpcResponse ! GrpcError {
-		let extraHdrs = BuildGrpcRequestExtraHeaders(metadata, self.defaultTimeoutNs)
-		let framedBody = EncodeGrpcMessage(reqBytes)
-		let h2Resp = match self.h2.Request("POST", path, extraHdrs, framedBody) {
-			.Ok(r) => r
-			.Err(e) => {
-				return .Err(MapH2ErrorToGrpc(e))
-			}
-		}
-		ParseGrpcResponseFromH2(h2Resp, self.maxMessageSize)
+		self.UnaryCallFull(path, reqBytes, metadata)
 	}
 
 	/// Executes a server-streaming gRPC call on `path`, returning all received message payloads in order.

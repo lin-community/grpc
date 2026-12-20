@@ -285,14 +285,19 @@ fun ReadU32BE(data: List[U8], pos: I64) -> U32 {
 	b0 << 24u32 | b1 << 16u32 | b2 << 8u32 | b3
 }
 
-fun SliceListU8(src: List[U8], start: I64, end: I64) -> List[U8] {
-	let out: List[U8] = []
+/// Appends `src[start..end]` into `dst`.
+pub fun AppendBytesRange(dst: List[U8], src: List[U8], start: I64, end: I64) {
 	var i = if start < 0 { 0 } else { start }
 	let limit = if end > src.Len() { src.Len() } else { end }
 	for i < limit {
-		out.Push(src[i])
+		dst.Push(src[i])
 		i += 1
 	}
+}
+
+fun SliceListU8(src: List[U8], start: I64, end: I64) -> List[U8] {
+	let out: List[U8] = []
+	AppendBytesRange(out, src, start, end)
 	out
 }
 
@@ -533,35 +538,39 @@ pub fun EncodeH2Frame(frame: H2Frame) -> List[U8] ! H2Error {
 	out.Push(frame.frameType.ToU8())
 	out.Push(frame.flags)
 	AppendU32BE(out, frame.streamId & 0x7FFFFFFFu32)
-	var i: I64 = 0
-	for i < n {
-		out.Push(frame.payload[i])
-		i += 1
-	}
+	AppendBytesRange(out, frame.payload, 0, n)
 	.Ok(out)
 }
 
-/// Decodes one RFC 9113 HTTP/2 frame from the start of `data`, enforcing `maxFrameSize`.
-/// Returns `(frame, totalBytesConsumed)` or `.Err(.UnexpectedEof)` if more bytes are needed.
-pub fun DecodeH2Frame(data: List[U8], maxFrameSize: I64) -> struct(H2Frame, I64) ! H2Error {
-	if data.Len() < H2_FRAME_HEADER_LEN { return .Err(.UnexpectedEof) }
-	let payloadLen = ReadU24BE(data, 0)
+/// Decodes one RFC 9113 HTTP/2 frame from `data[offset..]`, enforcing `maxFrameSize`.
+/// Returns `(frame, nextOffset)` (absolute index after the frame) or `.Err(.UnexpectedEof)` if more bytes are needed.
+pub fun DecodeH2FrameAt(data: List[U8], offset: I64, maxFrameSize: I64) -> struct(H2Frame, I64) ! H2Error {
+	if offset < 0 || offset > data.Len() { return .Err(.UnexpectedEof) }
+	let avail = data.Len() - offset
+	if avail < H2_FRAME_HEADER_LEN { return .Err(.UnexpectedEof) }
+	let payloadLen = ReadU24BE(data, offset)
 	let limit = if maxFrameSize > 0 { maxFrameSize } else { H2_DEFAULT_MAX_FRAME_SIZE }
 	if payloadLen > limit {
 		return .Err(.FrameSizeError("frame payload " + I64ToString(payloadLen) + " exceeds max " + I64ToString(limit)))
 	}
 	let totalLen = H2_FRAME_HEADER_LEN + payloadLen
-	if data.Len() < totalLen { return .Err(.UnexpectedEof) }
-	let frameType = H2FrameType.FromU8(data[3])
-	let flags = data[4]
-	let streamId = ReadU32BE(data, 5) & 0x7FFFFFFFu32
-	let payload = SliceListU8(data, H2_FRAME_HEADER_LEN, totalLen)
+	if avail < totalLen { return .Err(.UnexpectedEof) }
+	let frameType = H2FrameType.FromU8(data[offset + 3])
+	let flags = data[offset + 4]
+	let streamId = ReadU32BE(data, offset + 5) & 0x7FFFFFFFu32
+	let payload = SliceListU8(data, offset + H2_FRAME_HEADER_LEN, offset + totalLen)
 	.Ok(.(H2Frame{
 		frameType: frameType
 		flags: flags
 		streamId: streamId
 		payload: payload
-	}, totalLen))
+	}, offset + totalLen))
+}
+
+/// Decodes one RFC 9113 HTTP/2 frame from the start of `data`, enforcing `maxFrameSize`.
+/// Returns `(frame, totalBytesConsumed)` or `.Err(.UnexpectedEof)` if more bytes are needed.
+pub fun DecodeH2Frame(data: List[U8], maxFrameSize: I64) -> struct(H2Frame, I64) ! H2Error {
+	DecodeH2FrameAt(data, 0, maxFrameSize)
 }
 
 // ============================================================================
@@ -1035,37 +1044,36 @@ pub struct H2Request {
 	pub trailers: List[HpackHeader]
 }
 
+/// Partitions `rawHeaders` into pseudo-header values (first occurrence wins) and regular headers.
+fun SplitPseudoHeaders(rawHeaders: List[HpackHeader]) -> struct(Map[String, String], List[HpackHeader]) {
+	let pseudo: Map[String, String] = [:]
+	let regular: List[HpackHeader] = []
+	var i: I64 = 0
+	for i < rawHeaders.Len() {
+		let h = rawHeaders[i]
+		if h.name.StartsWith(":") {
+			if !pseudo.Has(h.name) {
+				pseudo.Set(h.name, h.value)
+			}
+		} else {
+			regular.Push(h)
+		}
+		i += 1
+	}
+	.(pseudo, regular)
+}
+
 def H2Request {
 	/// Builds an `H2Request` from decoded initial headers, body bytes, and trailers.
 	pub fun FromParts(streamId: U32, rawHeaders: List[HpackHeader], body: List[U8], trailers: List[HpackHeader]) -> H2Request {
-		var method = ""
-		var scheme = ""
-		var authority = ""
-		var path = ""
-		let regular: List[HpackHeader] = []
-		var i: I64 = 0
-		for i < rawHeaders.Len() {
-			let h = rawHeaders[i]
-			if h.name == ":method" {
-				method = h.value
-			} else if h.name == ":scheme" {
-				scheme = h.value
-			} else if h.name == ":authority" {
-				authority = h.value
-			} else if h.name == ":path" {
-				path = h.value
-			} else {
-				regular.Push(h)
-			}
-			i += 1
-		}
+		let split = SplitPseudoHeaders(rawHeaders)
 		H2Request{
 			streamId: streamId
-			method: method
-			scheme: scheme
-			authority: authority
-			path: path
-			headers: regular
+			method: split.0.GetOr(":method", "")
+			scheme: split.0.GetOr(":scheme", "")
+			authority: split.0.GetOr(":authority", "")
+			path: split.0.GetOr(":path", "")
+			headers: split.1
 			body: body
 			trailers: trailers
 		}
@@ -1120,24 +1128,15 @@ def H2Response {
 	/// Builds an `H2Response` from decoded initial headers, body bytes, and trailers.
 
 	pub fun FromParts(streamId: U32, rawHeaders: List[HpackHeader], body: List[U8], trailers: List[HpackHeader]) -> H2Response {
-		var status: I64 = 0
-		let regular: List[HpackHeader] = []
-		var i: I64 = 0
-		for i < rawHeaders.Len() {
-			let h = rawHeaders[i]
-			if h.name == ":status" {
-				if let .Some(code) = ParseAsciiInt(h.value) {
-					status = code
-				}
-			} else {
-				regular.Push(h)
-			}
-			i += 1
+		let split = SplitPseudoHeaders(rawHeaders)
+		let status = match ParseAsciiInt(split.0.GetOr(":status", "")) {
+			.Some(code) => code
+			.None => 0
 		}
 		H2Response{
 			streamId: streamId
 			status: status
-			headers: regular
+			headers: split.1
 			body: body
 			trailers: trailers
 		}

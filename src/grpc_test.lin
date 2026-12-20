@@ -936,6 +936,9 @@ fun TestHttp2LoopbackLargeHeadersContinuationAndPing(t: ^testing.Test) {
 		}
 	}
 
+	client.SetReadTimeoutMs(5000)
+	client.SetWriteTimeoutMs(5000)
+
 	// Send a PING before the request (server automatically responds with PING ACK).
 	if let .Err(e) = client.conn.SendPing([1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8]) {
 		t.Fail("SendPing failed: " + e.Message())
@@ -959,4 +962,146 @@ fun TestHttp2LoopbackLargeHeadersContinuationAndPing(t: ^testing.Test) {
 
 	client.Close()
 	serverTask.Join()
+}
+
+@Test
+fun TestHuffmanTableDecodeBoundariesAndStringHelpers(t: ^testing.Test) {
+	// Exercise different payload sizes to cover bit-buffer refills across the 56-bit boundary.
+	var len: I64 = 0
+	for len < 96 {
+		let sb = StringBuilder.New()
+		var i: I64 = 0
+		for i < len {
+			sb.AppendByte(((i * 37 + len * 11) % 256) as U8)
+			i += 1
+		}
+		let raw = sb.Build()
+		let encoded = HuffmanEncodeString(raw)
+		match HuffmanDecodeToString(encoded) {
+			.Ok(decoded) => {
+				if decoded != raw {
+					t.Fail("Huffman string roundtrip mismatch at len=" + I64ToString(len))
+					return
+				}
+			}
+			.Err(e) => {
+				t.Fail("Huffman string decode failed at len=" + I64ToString(len) + ": " + e.Message())
+				return
+			}
+		}
+		len += 1
+	}
+	// RFC 7541 Appendix C.4.1 canonical "www.example.com" Huffman vector
+	AssertBytesEq(t, HuffmanEncodeString("www.example.com"), [0xf1u8, 0xe3u8, 0xc2u8, 0xe5u8, 0xf2u8, 0x3au8, 0x6bu8, 0xa0u8, 0xabu8, 0x90u8, 0xf4u8, 0xffu8], "www.example.com Huffman bytes")
+	match HuffmanDecodeToString([0xf1u8, 0xe3u8, 0xc2u8, 0xe5u8, 0xf2u8, 0x3au8, 0x6bu8, 0xa0u8, 0xabu8, 0x90u8, 0xf4u8, 0xffu8]) {
+		.Ok(s) => t.Equal(s, "www.example.com")
+		.Err(e) => t.Fail(e.Message())
+	}
+	// Invalid padding bit patterns must still be rejected by the table fast path.
+	if let .Ok(_) = HuffmanDecode([0x00u8]) {
+		t.Fail("expected invalid padding rejection")
+	}
+	if let .Ok(_) = HuffmanDecode([0xFEu8]) {
+		t.Fail("expected invalid padding rejection for 0xFE")
+	}
+}
+
+@Test
+fun TestHttp2DecodeFrameAtCursorStickyFrames(t: ^testing.Test) {
+	// Build 40 concatenated frames and decode them via offset cursor without slicing.
+	let stream: List[U8] = []
+	var i: I64 = 0
+	for i < 40 {
+		let payload = StringToBytes("fragment-" + I64ToString(i))
+		let frame = H2Frame{
+			frameType: .Data
+			flags: 0u8
+			streamId: (i + 1) as U32
+			payload: payload
+		}
+		match EncodeH2Frame(frame) {
+			.Ok(wire) => {
+				var k = 0
+				for k < wire.Len() {
+					stream.Push(wire[k])
+					k += 1
+				}
+			}
+			.Err(e) => {
+				t.Fail(e.Message())
+				return
+			}
+		}
+		i += 1
+	}
+	var cursor: I64 = 0
+	var count: I64 = 0
+	for cursor < stream.Len() {
+		match DecodeH2FrameAt(stream, cursor, H2_DEFAULT_MAX_FRAME_SIZE) {
+			.Ok(pair) => {
+				t.Equal(pair.0.streamId, (count + 1) as U32)
+				t.Equal(BytesToString(pair.0.payload), "fragment-" + I64ToString(count))
+				cursor = pair.1
+				count += 1
+			}
+			.Err(e) => {
+				t.Fail("DecodeH2FrameAt failed: " + e.Message())
+				return
+			}
+		}
+	}
+	t.Equal(count, 40)
+}
+
+@Bench
+fun BenchGrpcHpackHuffmanRoundtrip4KB(b: ^testing.Bench) {
+	let sb = StringBuilder.New()
+	let chunk = "content-type: application/grpc+proto; x-trace-id: 0123456789abcdef\n"
+	var i: I64 = 0
+	for i < 40 {
+		sb.Append(chunk)
+		i += 1
+	}
+	let raw = sb.Build()
+	let encoded = HuffmanEncodeString(raw)
+	b.SetBytes(encoded.Len())
+	b.Iter(() => {
+		let enc = HuffmanEncodeString(raw)
+		match HuffmanDecodeToString(enc) {
+			.Ok(s) => b.Keep(s.Len())
+			.Err(_) => {}
+		}
+	})
+}
+
+@Bench
+fun BenchGrpcHttp2FrameEncodeDecode64KB(b: ^testing.Bench) {
+	let payload: List[U8] = []
+	var i: I64 = 0
+	for i < 65536 {
+		payload.Push((i * 13 & 255) as U8)
+		i += 1
+	}
+	let frame = H2Frame{
+		frameType: .Data
+		flags: 0u8
+		streamId: 1u32
+		payload: payload
+	}
+	let wire = match EncodeH2Frame(frame) {
+		.Ok(w) => w
+		.Err(_) => List[U8].New()
+	}
+	b.SetBytes(wire.Len())
+	b.Iter(() => {
+		match EncodeH2Frame(frame) {
+			.Ok(w) => {
+				match DecodeH2Frame(w, H2_DEFAULT_MAX_FRAME_SIZE) {
+					.Ok(pair) => b.Keep(pair.0.payload.Len())
+					.Err(_) => {}
+				}
+			}
+			.Err(_) => {}
+		}
+	})
 }

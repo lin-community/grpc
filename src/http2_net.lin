@@ -13,23 +13,31 @@ pub enum H2StreamEvent {
 	GoAway(U32, H2ErrorCode, String)
 }
 
+const H2_SEND_CHUNK_BYTES: I64 = 65536
+
 /// Stream-level event emitted by `H2Conn.ReadEvent`.
 
 fun SendAllRaw(stream: net.TcpStream, data: List[U8]) -> Unit ! H2Error {
 	if data.Len() == 0 { return .Ok(.()) }
-	var offset: I64 = 0
 	let total = data.Len()
-	for offset < total {
-		let chunk = BytesRangeToString(data, offset, total)
-		match stream.Send(chunk) {
-			.Ok(sent) => {
-				if sent <= 0 { return .Err(.IoError("tcp send wrote 0 bytes")) }
-				offset += sent
-			}
-			.Err(e) => {
-				return .Err(.IoError(e))
+	var pos: I64 = 0
+	for pos < total {
+		let end = if pos + H2_SEND_CHUNK_BYTES < total { pos + H2_SEND_CHUNK_BYTES } else { total }
+		let chunk = BytesRangeToString(data, pos, end)
+		var off: I64 = 0
+		for off < chunk.Len() {
+			let piece = if off == 0 { chunk } else { chunk.Slice(off, chunk.Len()) }
+			match stream.Send(piece) {
+				.Ok(sent) => {
+					if sent <= 0 { return .Err(.IoError("tcp send wrote 0 bytes")) }
+					off += sent
+				}
+				.Err(e) => {
+					return .Err(.IoError(e))
+				}
 			}
 		}
+		pos = end
 	}
 	.Ok(.())
 }
@@ -54,7 +62,9 @@ pub struct H2Conn {
 	pub flow: H2FlowControl
 	streamStates: Map[U32, H2StreamState]
 	readBuf: List[U8]
+	readPos: I64
 	pendingEvents: List[H2StreamEvent]
+	pendingEventHead: I64
 	pub peerMaxStreamId: U32
 	closed: Bool
 }
@@ -81,7 +91,9 @@ def H2Conn {
 			flow: H2FlowControl.New()
 			streamStates: [:]
 			readBuf: []
+			readPos: 0
 			pendingEvents: []
+			pendingEventHead: 0
 			peerMaxStreamId: 0u32
 			closed: false
 		}
@@ -108,14 +120,17 @@ def H2Conn {
 			flow: H2FlowControl.New()
 			streamStates: [:]
 			readBuf: []
+			readPos: 0
 			pendingEvents: []
+			pendingEventHead: 0
 			peerMaxStreamId: 0u32
 			closed: false
 		}
 		// 1. Read and validate exact 24-byte client preface.
 		_ = try conn.EnsureReadBytes(24)
-		let gotPreface = BytesRangeToString(conn.readBuf, 0, 24)
-		conn.readBuf = DropFrontU8(conn.readBuf, 24)
+		let gotPreface = BytesRangeToString(conn.readBuf, conn.readPos, conn.readPos + 24)
+		conn.readPos += 24
+		conn.CompactReadBuf()
 		if gotPreface != H2_CLIENT_PREFACE {
 			_ = conn.SendFrame(H2Frame.GoAway(0u32, .ProtocolError, "invalid preface"))
 			conn.Close()
@@ -162,16 +177,27 @@ def H2Conn {
 		SendAllRaw(self.stream, wire)
 	}
 
+	fun CompactReadBuf(var self) {
+		let pos = self.readPos
+		if pos <= 0 { return }
+		let total = self.readBuf.Len()
+		if pos >= total {
+			self.readBuf.Clear()
+			self.readPos = 0
+			return
+		}
+		if pos >= 65536 || pos * 2 >= total {
+			self.readBuf = SliceListU8(self.readBuf, pos, total)
+			self.readPos = 0
+		}
+	}
+
 	fun EnsureReadBytes(var self, minBytes: I64) -> Unit ! H2Error {
-		for self.readBuf.Len() < minBytes {
+		for self.readBuf.Len() - self.readPos < minBytes {
 			match self.stream.Recv(16384) {
 				.Ok(chunk) => {
 					if chunk.Len() == 0 { return .Err(.UnexpectedEof) }
-					var i: I64 = 0
-					for i < chunk.Len() {
-						self.readBuf.Push(chunk.ByteAt(i))
-						i += 1
-					}
+					AppendStringBytes(self.readBuf, chunk)
 				}
 				.Err(e) => {
 					return .Err(.IoError(e))
@@ -185,14 +211,15 @@ def H2Conn {
 
 	pub fun ReadRawFrame(var self) -> H2Frame ! H2Error {
 		_ = try self.EnsureReadBytes(H2_FRAME_HEADER_LEN)
-		let payloadLen = ReadU24BE(self.readBuf, 0)
+		let payloadLen = ReadU24BE(self.readBuf, self.readPos)
 		if payloadLen > self.localSettings.maxFrameSize {
 			return .Err(.FrameSizeError("peer frame payload " + I64ToString(payloadLen) + " exceeds local max " + I64ToString(self.localSettings.maxFrameSize)))
 		}
 		let totalLen = H2_FRAME_HEADER_LEN + payloadLen
 		_ = try self.EnsureReadBytes(totalLen)
-		let decoded = try DecodeH2Frame(self.readBuf, self.localSettings.maxFrameSize)
-		self.readBuf = DropFrontU8(self.readBuf, decoded.1)
+		let decoded = try DecodeH2FrameAt(self.readBuf, self.readPos, self.localSettings.maxFrameSize)
+		self.readPos = decoded.1
+		self.CompactReadBuf()
 		.Ok(decoded.0)
 	}
 
@@ -450,15 +477,22 @@ def H2Conn {
 	/// Reads the next stream-level `H2StreamEvent`, automatically processing `SETTINGS`, `PING`, `WINDOW_UPDATE`, and `PRIORITY`.
 
 	pub fun ReadEvent(var self) -> H2StreamEvent ! H2Error {
-		if self.pendingEvents.Len() > 0 {
-			let first = self.pendingEvents[0]
-			let rest: List[H2StreamEvent] = []
-			var i: I64 = 1
-			for i < self.pendingEvents.Len() {
-				rest.Push(self.pendingEvents[i])
-				i += 1
+		if self.pendingEventHead < self.pendingEvents.Len() {
+			let first = self.pendingEvents[self.pendingEventHead]
+			self.pendingEventHead += 1
+			if self.pendingEventHead >= self.pendingEvents.Len() {
+				self.pendingEvents.Clear()
+				self.pendingEventHead = 0
+			} else if self.pendingEventHead >= 64 && self.pendingEventHead * 2 >= self.pendingEvents.Len() {
+				let remaining: List[H2StreamEvent] = []
+				var k = self.pendingEventHead
+				for k < self.pendingEvents.Len() {
+					remaining.Push(self.pendingEvents[k])
+					k += 1
+				}
+				self.pendingEvents = remaining
+				self.pendingEventHead = 0
 			}
-			self.pendingEvents = rest
 			return .Ok(first)
 		}
 		for {
@@ -515,6 +549,16 @@ def H2Client {
 		let conn = try H2Conn.ClientHandshake(tcp)
 		let authority = host + ":" + I64ToString(port)
 		.Ok(H2Client{ conn: conn; authority: authority; nextStreamId: 1u32 })
+	}
+
+	/// Sets the underlying TCP read timeout in milliseconds (`0` disables timeout).
+	pub fun SetReadTimeoutMs(var self, ms: I64) {
+		self.conn.SetReadTimeoutMs(ms)
+	}
+
+	/// Sets the underlying TCP write timeout in milliseconds (`0` disables timeout).
+	pub fun SetWriteTimeoutMs(var self, ms: I64) {
+		self.conn.SetWriteTimeoutMs(ms)
 	}
 
 	/// Allocates the next odd client-initiated HTTP/2 stream ID (`1, 3, 5, ...`).
