@@ -18,6 +18,9 @@ pub const H2_DEFAULT_WINDOW_SIZE: I64 = 65535
 /// Maximum HTTP/2 flow-control window size (`2^31 - 1`, RFC 9113 §6.9.1).
 pub const H2_MAX_WINDOW_SIZE: I64 = 2147483647
 
+/// Maximum valid HTTP/2 stream identifier (`2^31 - 1`, odd, RFC 9113 §5.1.1).
+pub const H2_MAX_STREAM_ID: U32 = 0x7FFFFFFFu32
+
 /// HTTP/2 frame flags (RFC 9113 §6).
 pub const H2_FLAG_NONE: U8 = 0x00u8
 pub const H2_FLAG_END_STREAM: U8 = 0x01u8
@@ -1044,7 +1047,41 @@ pub struct H2Request {
 	pub trailers: List[HpackHeader]
 }
 
+/// Validates HTTP/2 pseudo-header rules (RFC 9113 §8.3): pseudo-headers must precede regular
+/// headers, no pseudo-header name may repeat, `isResponse` restricts the set to `:status`, and
+/// trailers must not contain any pseudo-header fields. Returns `.Err(.ProtocolError(_))` on malformed blocks.
+pub fun ValidateH2Headers(headers: List[HpackHeader], isResponse: Bool, isTrailers: Bool) -> Unit ! H2Error {
+	let seenPseudo: Map[String, Bool] = [:]
+	var sawRegular = false
+	var i: I64 = 0
+	for i < headers.Len() {
+		let name = headers[i].name
+		if name.Len() == 0 { return .Err(.ProtocolError("empty header field name")) }
+		if name.ByteAt(0) == b':' {
+			if isTrailers {
+				return .Err(.ProtocolError("pseudo-header field " + name + " is not allowed in trailers"))
+			}
+			if sawRegular {
+				return .Err(.ProtocolError("pseudo-header field " + name + " appears after regular header fields"))
+			}
+			if seenPseudo.Has(name) {
+				return .Err(.ProtocolError("duplicate pseudo-header field " + name))
+			}
+			let allowed = if isResponse { name == ":status" } else { name == ":method" || name == ":scheme" || name == ":authority" || name == ":path" }
+			if !allowed {
+				return .Err(.ProtocolError("invalid pseudo-header field " + name))
+			}
+			seenPseudo.Set(name, true)
+		} else {
+			sawRegular = true
+		}
+		i += 1
+	}
+	.Ok(.())
+}
+
 /// Partitions `rawHeaders` into pseudo-header values (first occurrence wins) and regular headers.
+/// Callers parsing untrusted wire blocks should validate them with `ValidateH2Headers` first.
 fun SplitPseudoHeaders(rawHeaders: List[HpackHeader]) -> struct(Map[String, String], List[HpackHeader]) {
 	let pseudo: Map[String, String] = [:]
 	let regular: List[HpackHeader] = []

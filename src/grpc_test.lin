@@ -520,6 +520,142 @@ fun TestHttp2ContinuationAssemblyAndFlowControl(t: ^testing.Test) {
 	}
 }
 
+@Test
+fun TestHttp2PseudoHeaderValidation(t: ^testing.Test) {
+	let validReq: List[HpackHeader] = [HpackHeader.New(":method", "POST"), HpackHeader.New(":scheme", "http"), HpackHeader.New(":path", "/pkg.Svc/M"), HpackHeader.New(":authority", "localhost"), HpackHeader.New("content-type", "application/grpc")]
+	match ValidateH2Headers(validReq, false, false) {
+		.Ok(_) => {}
+		.Err(e) => t.Fail("valid request headers rejected: " + e.Message())
+	}
+	let validResp: List[HpackHeader] = [HpackHeader.New(":status", "200"), HpackHeader.New("content-type", "application/grpc")]
+	match ValidateH2Headers(validResp, true, false) {
+		.Ok(_) => {}
+		.Err(e) => t.Fail("valid response headers rejected: " + e.Message())
+	}
+	let validTrailers: List[HpackHeader] = [HpackHeader.New("grpc-status", "0")]
+	match ValidateH2Headers(validTrailers, true, true) {
+		.Ok(_) => {}
+		.Err(e) => t.Fail("valid trailers rejected: " + e.Message())
+	}
+
+	// Duplicate :method / :path must be rejected.
+	let dupMethod: List[HpackHeader] = [HpackHeader.New(":method", "POST"), HpackHeader.New(":method", "GET"), HpackHeader.New(":path", "/dup")]
+	match ValidateH2Headers(dupMethod, false, false) {
+		.Err(.ProtocolError(msg)) => t.Assert(msg.Contains("duplicate pseudo-header"))
+		_ => t.Fail("expected duplicate :method to be rejected")
+	}
+	let dupPath: List[HpackHeader] = [HpackHeader.New(":method", "POST"), HpackHeader.New(":path", "/a"), HpackHeader.New(":path", "/b")]
+	match ValidateH2Headers(dupPath, false, false) {
+		.Err(.ProtocolError(msg)) => t.Assert(msg.Contains("duplicate pseudo-header"))
+		_ => t.Fail("expected duplicate :path to be rejected")
+	}
+	// Duplicate :status in a response must be rejected.
+	let dupStatus: List[HpackHeader] = [HpackHeader.New(":status", "200"), HpackHeader.New(":status", "500")]
+	match ValidateH2Headers(dupStatus, true, false) {
+		.Err(.ProtocolError(msg)) => t.Assert(msg.Contains("duplicate pseudo-header"))
+		_ => t.Fail("expected duplicate :status to be rejected")
+	}
+	// Pseudo-header after a regular header must be rejected.
+	let pseudoAfterRegular: List[HpackHeader] = [HpackHeader.New(":method", "POST"), HpackHeader.New("content-type", "application/grpc"), HpackHeader.New(":path", "/late")]
+	match ValidateH2Headers(pseudoAfterRegular, false, false) {
+		.Err(.ProtocolError(msg)) => t.Assert(msg.Contains("after regular header"))
+		_ => t.Fail("expected pseudo-after-regular to be rejected")
+	}
+	// Pseudo-headers in trailers and invalid pseudo names must be rejected.
+	let pseudoInTrailers: List[HpackHeader] = [HpackHeader.New(":status", "200"), HpackHeader.New("grpc-status", "0")]
+	match ValidateH2Headers(pseudoInTrailers, true, true) {
+		.Err(.ProtocolError(msg)) => t.Assert(msg.Contains("trailers"))
+		_ => t.Fail("expected pseudo-header in trailers to be rejected")
+	}
+	let badResponsePseudo: List[HpackHeader] = [HpackHeader.New(":method", "GET")]
+	match ValidateH2Headers(badResponsePseudo, true, false) {
+		.Err(.ProtocolError(_)) => {}
+		_ => t.Fail("expected request pseudo-header in response to be rejected")
+	}
+	let badRequestPseudo: List[HpackHeader] = [HpackHeader.New(":status", "200")]
+	match ValidateH2Headers(badRequestPseudo, false, false) {
+		.Err(.ProtocolError(_)) => {}
+		_ => t.Fail("expected response pseudo-header in request to be rejected")
+	}
+}
+
+@Test
+fun TestHttp2StreamIdAllocationExhaustion(t: ^testing.Test) {
+	var next = 1u32
+	match AllocateClientStreamId(var next) {
+		.Ok(sid) => {
+			t.Equal(sid, 1u32)
+			t.Equal(next, 3u32)
+		}
+		.Err(e) => t.Fail("first stream ID allocation failed: " + e.Message())
+	}
+	// Allocate the final valid odd 31-bit stream ID, then reject without wrapping.
+	next = 0x7FFFFFFFu32
+	match AllocateClientStreamId(var next) {
+		.Ok(sid) => {
+			t.Equal(sid, 0x7FFFFFFFu32)
+			t.Equal(next, 0x80000001u32)
+		}
+		.Err(e) => t.Fail("final stream ID allocation failed: " + e.Message())
+	}
+	match AllocateClientStreamId(var next) {
+		.Err(.ProtocolError(msg)) => t.Assert(msg.Contains("exhausted"))
+		.Ok(sid) => t.Fail("expected exhaustion error, got stream ID " + I64ToString(sid as I64))
+		_ => t.Fail("expected ProtocolError on stream ID exhaustion")
+	}
+	// Zero, even, and out-of-range counters must never produce valid stream IDs.
+	let badStarts: List[U32] = [0u32, 2u32, 0x80000001u32, 0xFFFFFFFFu32]
+	var i: I64 = 0
+	for i < badStarts.Len() {
+		var bad = badStarts[i]
+		match AllocateClientStreamId(var bad) {
+			.Err(.ProtocolError(_)) => {}
+			.Ok(sid) => t.Fail("expected error for invalid next stream ID " + I64ToString(badStarts[i] as I64) + ", got " + I64ToString(sid as I64))
+			_ => t.Fail("expected ProtocolError for invalid next stream ID")
+		}
+		i += 1
+	}
+}
+
+@When(BuildTarget.HAS_NET)
+@Test
+fun TestHttp2LoopbackRejectsDuplicatePseudoHeaders(t: ^testing.Test) {
+	var srv = match H2Server.Bind("127.0.0.1", 0) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail(e.Message())
+			return
+		}
+	}
+	defer {
+		srv.Close()
+	}
+	let port = srv.Port()
+	let serverTask = spawn {
+		match srv.ServeOne((_: H2Request) => H2Response.New(200, [], [], [])) {
+			.Err(.ProtocolError(_)) => true
+			_ => false
+		}
+	}
+	var client = match H2Client.Connect("127.0.0.1", port) {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail(e.Message())
+			return
+		}
+	}
+	client.SetReadTimeoutMs(2000)
+	client.SetWriteTimeoutMs(2000)
+	let dupHeaders: List[HpackHeader] = [HpackHeader.New(":method", "POST"), HpackHeader.New(":scheme", "http"), HpackHeader.New(":path", "/dup"), HpackHeader.New(":method", "GET")]
+	match client.conn.SendHeaders(1u32, dupHeaders, true) {
+		.Ok(_) => {}
+		.Err(e) => t.Fail("sending malformed headers failed: " + e.Message())
+	}
+	let rejected = serverTask.Join()
+	t.Assert(rejected)
+	client.conn.Close()
+}
+
 // ============================================================================
 // gRPC Framing, Status Codes, Percent-Encoding, Timeout, Metadata
 // ============================================================================

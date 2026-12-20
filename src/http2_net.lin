@@ -66,6 +66,7 @@ pub struct H2Conn {
 	pendingEvents: List[H2StreamEvent]
 	pendingEventHead: I64
 	pub peerMaxStreamId: U32
+	initialHeadersSeen: Map[U32, Bool]
 	closed: Bool
 }
 
@@ -95,6 +96,7 @@ def H2Conn {
 			pendingEvents: []
 			pendingEventHead: 0
 			peerMaxStreamId: 0u32
+			initialHeadersSeen: [:]
 			closed: false
 		}
 		// 1. Send 24-byte HTTP/2 client connection preface.
@@ -124,6 +126,7 @@ def H2Conn {
 			pendingEvents: []
 			pendingEventHead: 0
 			peerMaxStreamId: 0u32
+			initialHeadersSeen: [:]
 			closed: false
 		}
 		// 1. Read and validate exact 24-byte client preface.
@@ -470,6 +473,9 @@ def H2Conn {
 				return .Err(.CompressionError(e.Message()))
 			}
 		}
+		let isTrailers = self.initialHeadersSeen.Has(assembled.streamId)
+		_ = try ValidateH2Headers(headers, self.isClient, isTrailers)
+		self.initialHeadersSeen.Set(assembled.streamId, true)
 		self.SetStreamState(assembled.streamId, nextState)
 		.Ok(.Some(.Headers(assembled.streamId, headers, assembled.endStream)))
 	}
@@ -529,6 +535,22 @@ def PartialH2Response {
 	}
 }
 
+/// Allocates the next odd 31-bit HTTP/2 client stream ID (`1, 3, 5, ..., 2^31 - 1`) from
+/// `nextStreamId` and advances it. Once the 31-bit space is exhausted, returns
+/// `.Err(.ProtocolError(...))` instead of wrapping to an invalid or reused stream ID.
+pub fun AllocateClientStreamId(var nextStreamId: U32) -> U32 ! H2Error {
+	let sid = nextStreamId
+	if sid == 0u32 || sid > H2_MAX_STREAM_ID || sid & 1u32 == 0u32 {
+		return .Err(.ProtocolError("client stream ID space exhausted"))
+	}
+	if sid == H2_MAX_STREAM_ID {
+		nextStreamId = H2_MAX_STREAM_ID + 2u32
+	} else {
+		nextStreamId = sid + 2u32
+	}
+	.Ok(sid)
+}
+
 pub struct H2Client {
 	pub conn: H2Conn
 	pub authority: String
@@ -562,17 +584,30 @@ def H2Client {
 	}
 
 	/// Allocates the next odd client-initiated HTTP/2 stream ID (`1, 3, 5, ...`).
+	/// Returns `0` as an exhaustion sentinel once the 31-bit odd ID space is exhausted;
+	/// prefer `TryNextStreamId` to receive an explicit `.Err(.ProtocolError(...))`.
 
 	pub fun NextStreamId(var self) -> U32 {
-		let sid = self.nextStreamId
-		self.nextStreamId += 2u32
-		sid
+		match self.TryNextStreamId() {
+			.Ok(sid) => sid
+			.Err(_) => 0u32
+		}
+	}
+
+	/// Allocates the next odd client-initiated HTTP/2 stream ID or returns `.Err(.ProtocolError(...))`
+	/// when the 31-bit odd stream ID space (`1..2^31-1`) is exhausted (never wraps or reuses IDs).
+
+	pub fun TryNextStreamId(var self) -> U32 ! H2Error {
+		var current = self.nextStreamId
+		let sid = try AllocateClientStreamId(var current)
+		self.nextStreamId = current
+		.Ok(sid)
 	}
 
 	/// Opens a new HTTP/2 stream by sending pseudo-headers and `extraHeaders`, returning the allocated stream ID.
 
 	pub fun OpenStream(var self, method: String, path: String, extraHeaders: List[HpackHeader], endStream: Bool) -> U32 ! H2Error {
-		let sid = self.NextStreamId()
+		let sid = try self.TryNextStreamId()
 		let allHeaders: List[HpackHeader] = [HpackHeader.New(":method", method), HpackHeader.New(":scheme", "http"), HpackHeader.New(":path", path), HpackHeader.New(":authority", self.authority)]
 		var i: I64 = 0
 		for i < extraHeaders.Len() {
