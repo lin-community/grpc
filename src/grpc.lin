@@ -1,0 +1,907 @@
+//! Pure-Lin gRPC over HTTP/2 wire protocol: 5-byte length-prefixed framing, 17 canonical status codes,
+//! `grpc-message` percent-encoding, `grpc-timeout` formatting/parsing, and ASCII / `-bin` metadata.
+
+import std.encoding
+
+/// Canonical gRPC HTTP/2 `content-type` header value.
+pub const GRPC_CONTENT_TYPE: String = "application/grpc"
+
+/// Default maximum gRPC message payload size (4 MiB).
+pub const GRPC_DEFAULT_MAX_MESSAGE_SIZE: I64 = 4194304
+
+/// Fixed 5-byte gRPC Length-Prefixed-Message frame header size (`1-byte flag + 4-byte BE length`).
+pub const GRPC_FRAME_HEADER_LEN: I64 = 5
+
+// ============================================================================
+// Canonical gRPC Status Codes (0..16)
+// ============================================================================
+
+/// All 17 canonical gRPC status codes defined by the gRPC specification.
+pub enum GrpcStatus {
+	Ok
+	Cancelled
+	Unknown
+	InvalidArgument
+	DeadlineExceeded
+	NotFound
+	AlreadyExists
+	PermissionDenied
+	ResourceExhausted
+	FailedPrecondition
+	Aborted
+	OutOfRange
+	Unimplemented
+	Internal
+	Unavailable
+	DataLoss
+	Unauthenticated
+}
+
+def GrpcStatus {
+	/// Converts an integer wire status code (`0..16`) into a `GrpcStatus` (unknown codes map to `.Unknown`).
+	pub fun FromCode(code: I64) -> GrpcStatus {
+		match code {
+			0 => .Ok
+			1 => .Cancelled
+			2 => .Unknown
+			3 => .InvalidArgument
+			4 => .DeadlineExceeded
+			5 => .NotFound
+			6 => .AlreadyExists
+			7 => .PermissionDenied
+			8 => .ResourceExhausted
+			9 => .FailedPrecondition
+			10 => .Aborted
+			11 => .OutOfRange
+			12 => .Unimplemented
+			13 => .Internal
+			14 => .Unavailable
+			15 => .DataLoss
+			16 => .Unauthenticated
+			_ => .Unknown
+		}
+	}
+
+	/// Maps a non-200 HTTP status code to a gRPC status code per the gRPC over HTTP/2 specification.
+
+	pub fun FromHttpStatus(httpStatus: I64) -> GrpcStatus {
+		match httpStatus {
+			400 => .Internal
+			401 => .Unauthenticated
+			403 => .PermissionDenied
+			404 => .Unimplemented
+			429 => .Unavailable
+			502 => .Unavailable
+			503 => .Unavailable
+			504 => .Unavailable
+			_ => .Unknown
+		}
+	}
+
+	/// Returns the canonical numeric code (`0..16`) for this status.
+
+	pub fun Code(self) -> I64 {
+		match self {
+			.Ok => 0
+			.Cancelled => 1
+			.Unknown => 2
+			.InvalidArgument => 3
+			.DeadlineExceeded => 4
+			.NotFound => 5
+			.AlreadyExists => 6
+			.PermissionDenied => 7
+			.ResourceExhausted => 8
+			.FailedPrecondition => 9
+			.Aborted => 10
+			.OutOfRange => 11
+			.Unimplemented => 12
+			.Internal => 13
+			.Unavailable => 14
+			.DataLoss => 15
+			.Unauthenticated => 16
+		}
+	}
+
+	/// Returns the canonical uppercase status name (e.g. `"OK"`, `"NOT_FOUND"`, `"UNAUTHENTICATED"`).
+
+	pub fun Name(self) -> String {
+		match self {
+			.Ok => "OK"
+			.Cancelled => "CANCELLED"
+			.Unknown => "UNKNOWN"
+			.InvalidArgument => "INVALID_ARGUMENT"
+			.DeadlineExceeded => "DEADLINE_EXCEEDED"
+			.NotFound => "NOT_FOUND"
+			.AlreadyExists => "ALREADY_EXISTS"
+			.PermissionDenied => "PERMISSION_DENIED"
+			.ResourceExhausted => "RESOURCE_EXHAUSTED"
+			.FailedPrecondition => "FAILED_PRECONDITION"
+			.Aborted => "ABORTED"
+			.OutOfRange => "OUT_OF_RANGE"
+			.Unimplemented => "UNIMPLEMENTED"
+			.Internal => "INTERNAL"
+			.Unavailable => "UNAVAILABLE"
+			.DataLoss => "DATA_LOSS"
+			.Unauthenticated => "UNAUTHENTICATED"
+		}
+	}
+
+	/// Returns `true` if this status is `GrpcStatus.Ok`.
+
+	pub fun IsOk(self) -> Bool {
+		match self {
+			.Ok => true
+			_ => false
+		}
+	}
+}
+
+def GrpcStatus: ToString {
+	pub fun ToString(self) -> String {
+		self.Name()
+	}
+}
+
+// ============================================================================
+// Metadata (ASCII + `-bin` Base64 Headers & Trailers)
+// ============================================================================
+
+/// A single gRPC metadata entry (lowercase key and wire value).
+pub struct MetadataEntry {
+	pub key: String
+	pub value: String
+}
+
+fun AsciiLower(s: String) -> String {
+	let sb = StringBuilder.New()
+	var i: I64 = 0
+	for i < s.Len() {
+		let b = s.ByteAt(i)
+		if b >= b'A' && b <= b'Z' {
+			sb.AppendByte((b as I64 + 32) as U8)
+		} else {
+			sb.AppendByte(b)
+		}
+		i += 1
+	}
+	sb.Build()
+}
+
+fun StripBase64Padding(s: String) -> String {
+	var end = s.Len()
+	for end > 0 && s.ByteAt(end - 1) == b'=' {
+		end -= 1
+	}
+	s.Slice(0, end)
+}
+
+fun EndsWithBin(key: String) -> Bool {
+	key.Len() >= 4 && key.Slice(key.Len() - 4, key.Len()) == "-bin"
+}
+
+fun IsGrpcReservedHeader(name: String) -> Bool {
+	if name.Len() > 0 && name.ByteAt(0) == b':' { return true }
+	name == "content-type" || name == "te" || name == "grpc-status" || name == "grpc-message" || name == "grpc-timeout" || name == "grpc-encoding" || name == "grpc-accept-encoding"
+}
+
+/// Ordered multi-value gRPC request/response metadata supporting ASCII and `-bin` binary (Base64) headers.
+pub struct Metadata {
+	entries: List[MetadataEntry]
+}
+
+def Metadata {
+	/// Creates a new empty `Metadata` collection.
+	pub fun New() -> Metadata {
+		Metadata{ entries: [] }
+	}
+
+	/// Returns the total number of key-value entries stored.
+
+	pub fun Len(self) -> I64 {
+		self.entries.Len()
+	}
+
+	/// Returns `true` when no entries are stored.
+
+	pub fun IsEmpty(self) -> Bool {
+		self.entries.Len() == 0
+	}
+
+	/// Returns a copy of all metadata entries in insertion order.
+
+	pub fun Entries(self) -> List[MetadataEntry] {
+		let out: List[MetadataEntry] = []
+		var i: I64 = 0
+		for i < self.entries.Len() {
+			out.Push(self.entries[i])
+			i += 1
+		}
+		out
+	}
+
+	/// Appends an ASCII metadata key-value entry (key is normalized to lowercase).
+
+	pub fun Append(var self, key: String, value: String) {
+		self.entries.Push(MetadataEntry{ key: AsciiLower(key); value: value })
+	}
+
+	/// Replaces all existing values for `key` with a single ASCII value.
+
+	pub fun Set(var self, key: String, value: String) {
+		let norm = AsciiLower(key)
+		let kept: List[MetadataEntry] = []
+		var i: I64 = 0
+		for i < self.entries.Len() {
+			if self.entries[i].key != norm {
+				kept.Push(self.entries[i])
+			}
+			i += 1
+		}
+		kept.Push(MetadataEntry{ key: norm; value: value })
+		self.entries = kept
+	}
+
+	/// Appends a binary `-bin` metadata entry, Base64-encoding `data` per the gRPC over HTTP/2 specification.
+	/// Automatically appends `"-bin"` if `key` does not already end with `"-bin"`.
+
+	pub fun AppendBin(var self, key: String, data: List[U8]) {
+		let norm = AsciiLower(key)
+		let binKey = if EndsWithBin(norm) { norm } else { norm + "-bin" }
+		let encoded = StripBase64Padding(encoding.Base64Encode(BytesToString(data)))
+		self.entries.Push(MetadataEntry{ key: binKey; value: encoded })
+	}
+
+	/// Replaces all existing values for a `-bin` metadata key with Base64-encoded `data`.
+
+	pub fun SetBin(var self, key: String, data: List[U8]) {
+		let norm = AsciiLower(key)
+		let binKey = if EndsWithBin(norm) { norm } else { norm + "-bin" }
+		let encoded = StripBase64Padding(encoding.Base64Encode(BytesToString(data)))
+		self.Set(binKey, encoded)
+	}
+
+	/// Returns the first ASCII value matching `key` (case-insensitive), or `.None`.
+
+	pub fun Get(self, key: String) -> ?String {
+		let norm = AsciiLower(key)
+		var i: I64 = 0
+		for i < self.entries.Len() {
+			if self.entries[i].key == norm { return .Some(self.entries[i].value) }
+			i += 1
+		}
+		.None
+	}
+
+	/// Returns all ASCII values matching `key` (case-insensitive).
+
+	pub fun GetAll(self, key: String) -> List[String] {
+		let norm = AsciiLower(key)
+		let out: List[String] = []
+		var i: I64 = 0
+		for i < self.entries.Len() {
+			if self.entries[i].key == norm {
+				out.Push(self.entries[i].value)
+			}
+			i += 1
+		}
+		out
+	}
+
+	/// Decodes and returns the first binary `-bin` metadata value matching `key`.
+
+	pub fun GetBin(self, key: String) -> ?List[U8] {
+		let norm = AsciiLower(key)
+		let binKey = if EndsWithBin(norm) { norm } else { norm + "-bin" }
+		if let .Some(raw) = self.Get(binKey) {
+			if let .Ok(decoded) = encoding.Base64Decode(raw) {
+				return .Some(StringToBytes(decoded))
+			}
+		}
+		.None
+	}
+
+	/// Decodes and returns all binary `-bin` metadata values matching `key`.
+
+	pub fun GetAllBin(self, key: String) -> List[List[U8]] {
+		let norm = AsciiLower(key)
+		let binKey = if EndsWithBin(norm) { norm } else { norm + "-bin" }
+		let rawVals = self.GetAll(binKey)
+		let out: List[List[U8]] = []
+		var i: I64 = 0
+		for i < rawVals.Len() {
+			if let .Ok(decoded) = encoding.Base64Decode(rawVals[i]) {
+				out.Push(StringToBytes(decoded))
+			}
+			i += 1
+		}
+		out
+	}
+
+	/// Converts all custom metadata entries into HPACK headers (skipping reserved HTTP/2 / gRPC headers).
+
+	pub fun ToHpackHeaders(self) -> List[HpackHeader] {
+		let out: List[HpackHeader] = []
+		var i: I64 = 0
+		for i < self.entries.Len() {
+			let e = self.entries[i]
+			if !IsGrpcReservedHeader(e.key) {
+				out.Push(HpackHeader.New(e.key, e.value))
+			}
+			i += 1
+		}
+		out
+	}
+
+	/// Extracts custom gRPC metadata entries from a list of decoded HPACK headers.
+
+	pub fun FromHpackHeaders(headers: List[HpackHeader]) -> Metadata {
+		var md = Metadata.New()
+		var i: I64 = 0
+		for i < headers.Len() {
+			let h = headers[i]
+			let norm = AsciiLower(h.name)
+			if !IsGrpcReservedHeader(norm) {
+				md.Append(norm, h.value)
+			}
+			i += 1
+		}
+		md
+	}
+}
+
+// ============================================================================
+// GrpcError
+// ============================================================================
+
+/// Structured gRPC error containing a canonical `GrpcStatus`, human-readable message, and optional trailers.
+pub struct GrpcError {
+	pub status: GrpcStatus
+	pub message: String
+	pub trailers: Metadata
+}
+
+def GrpcError {
+	/// Creates a `GrpcError` with status and message.
+	pub fun New(status: GrpcStatus, message: String) -> GrpcError {
+		GrpcError{ status: status; message: message; trailers: Metadata.New() }
+	}
+
+	/// Creates a `GrpcError` with status, message, and response trailers.
+
+	pub fun WithTrailers(status: GrpcStatus, message: String, trailers: Metadata) -> GrpcError {
+		GrpcError{ status: status; message: message; trailers: trailers }
+	}
+
+	/// Convenience constructor for `GrpcStatus.InvalidArgument`.
+
+	pub fun InvalidArgument(msg: String) -> GrpcError {
+		GrpcError.New(.InvalidArgument, msg)
+	}
+
+	/// Convenience constructor for `GrpcStatus.NotFound`.
+
+	pub fun NotFound(msg: String) -> GrpcError {
+		GrpcError.New(.NotFound, msg)
+	}
+
+	/// Convenience constructor for `GrpcStatus.Unimplemented`.
+
+	pub fun Unimplemented(msg: String) -> GrpcError {
+		GrpcError.New(.Unimplemented, msg)
+	}
+
+	/// Convenience constructor for `GrpcStatus.Internal`.
+
+	pub fun Internal(msg: String) -> GrpcError {
+		GrpcError.New(.Internal, msg)
+	}
+
+	/// Convenience constructor for `GrpcStatus.Unavailable`.
+
+	pub fun Unavailable(msg: String) -> GrpcError {
+		GrpcError.New(.Unavailable, msg)
+	}
+
+	/// Convenience constructor for `GrpcStatus.ResourceExhausted`.
+
+	pub fun ResourceExhausted(msg: String) -> GrpcError {
+		GrpcError.New(.ResourceExhausted, msg)
+	}
+
+	/// Formats this error as `"grpc(<STATUS>): <message>"`.
+
+	pub fun Format(self) -> String {
+		if self.message.Len() == 0 { return "grpc(" + self.status.Name() + ")" }
+		"grpc(" + self.status.Name() + "): " + self.message
+	}
+}
+
+def GrpcError: ToString {
+	pub fun ToString(self) -> String {
+		self.Format()
+	}
+}
+
+// ============================================================================
+// grpc-message Percent-Encoding / Decoding
+// ============================================================================
+
+fun HexDigitValue(b: U8) -> I64 {
+	if b >= b'0' && b <= b'9' { return (b - b'0') as I64 }
+	if b >= b'a' && b <= b'f' { return (b - b'a') as I64 + 10 }
+	if b >= b'A' && b <= b'F' { return (b - b'A') as I64 + 10 }
+	-1
+}
+
+/// Percent-encodes a `grpc-message` string per the gRPC over HTTP/2 specification:
+/// preserves printable ASCII `0x20..0x7E` except `%` (`0x25`), encoding all other octets as `%XX`.
+pub fun PercentEncodeGrpcMessage(s: String) -> String {
+	let hex = "0123456789ABCDEF"
+	let sb = StringBuilder.New()
+	var i: I64 = 0
+	for i < s.Len() {
+		let b = s.ByteAt(i)
+		let bi = b as I64
+		if bi >= 0x20 && bi <= 0x7E && bi != 0x25 {
+			sb.AppendByte(b)
+		} else {
+			sb.AppendByte(b'%')
+			sb.AppendByte(hex.ByteAt(bi >> 4 & 0xF))
+			sb.AppendByte(hex.ByteAt(bi & 0xF))
+		}
+		i += 1
+	}
+	sb.Build()
+}
+
+/// Percent-decodes a `grpc-message` header value, passing through malformed `%` sequences permissively.
+pub fun PercentDecodeGrpcMessage(s: String) -> String {
+	let sb = StringBuilder.New()
+	var i: I64 = 0
+	let n = s.Len()
+	for i < n {
+		let b = s.ByteAt(i)
+		if b == b'%' && i + 2 < n {
+			let hi = HexDigitValue(s.ByteAt(i + 1))
+			let lo = HexDigitValue(s.ByteAt(i + 2))
+			if hi >= 0 && lo >= 0 {
+				sb.AppendByte((hi << 4 | lo) as U8)
+				i += 3
+				continue
+			}
+		}
+		sb.AppendByte(b)
+		i += 1
+	}
+	sb.Build()
+}
+
+// ============================================================================
+// grpc-timeout Formatting & Parsing (`H` / `M` / `S` / `m` / `u` / `n`)
+// ============================================================================
+
+const NS_PER_MICRO: I64 = 1000
+const NS_PER_MILLI: I64 = 1000000
+const NS_PER_SEC: I64 = 1000000000
+const NS_PER_MIN: I64 = 60000000000
+const NS_PER_HOUR: I64 = 3600000000000
+const MAX_TIMEOUT_DIGITS_VAL: I64 = 99999999
+
+/// Formats a timeout duration in nanoseconds into a canonical gRPC `grpc-timeout` header value
+/// (`<1..8 digits><H|M|S|m|u|n>`).
+pub fun FormatGrpcTimeoutNs(nanos: I64) -> String {
+	if nanos <= 0 { return "0n" }
+	if nanos <= MAX_TIMEOUT_DIGITS_VAL { return I64ToString(nanos) + "n" }
+	let micros = (nanos + NS_PER_MICRO - 1) / NS_PER_MICRO
+	if micros <= MAX_TIMEOUT_DIGITS_VAL { return I64ToString(micros) + "u" }
+	let millis = (nanos + NS_PER_MILLI - 1) / NS_PER_MILLI
+	if millis <= MAX_TIMEOUT_DIGITS_VAL { return I64ToString(millis) + "m" }
+	let secs = (nanos + NS_PER_SEC - 1) / NS_PER_SEC
+	if secs <= MAX_TIMEOUT_DIGITS_VAL { return I64ToString(secs) + "S" }
+	let mins = (nanos + NS_PER_MIN - 1) / NS_PER_MIN
+	if mins <= MAX_TIMEOUT_DIGITS_VAL { return I64ToString(mins) + "M" }
+	let hours = (nanos + NS_PER_HOUR - 1) / NS_PER_HOUR
+	let clamped = if hours > MAX_TIMEOUT_DIGITS_VAL { MAX_TIMEOUT_DIGITS_VAL } else { hours }
+	I64ToString(clamped) + "H"
+}
+
+/// Parses a gRPC `grpc-timeout` header value (`H`/`M`/`S`/`m`/`u`/`n`) into nanoseconds.
+pub fun ParseGrpcTimeoutNs(s: String) -> I64 ! GrpcError {
+	let n = s.Len()
+	if n < 2 || n > 9 {
+		return .Err(GrpcError.InvalidArgument("invalid grpc-timeout length: " + s))
+	}
+	let unit = s.ByteAt(n - 1)
+	var val: I64 = 0
+	var i: I64 = 0
+	for i < n - 1 {
+		let b = s.ByteAt(i)
+		if b < b'0' || b > b'9' {
+			return .Err(GrpcError.InvalidArgument("invalid grpc-timeout digits: " + s))
+		}
+		val = val * 10 + (b - b'0') as I64
+		i += 1
+	}
+	let mult: I64 = if unit == b'n' {
+		1
+	} else if unit == b'u' {
+		NS_PER_MICRO
+	} else if unit == b'm' {
+		NS_PER_MILLI
+	} else if unit == b'S' {
+		NS_PER_SEC
+	} else if unit == b'M' {
+		NS_PER_MIN
+	} else if unit == b'H' {
+		NS_PER_HOUR
+	} else {
+		return .Err(GrpcError.InvalidArgument("invalid grpc-timeout unit: " + s))
+	}
+	if val > 0x7FFFFFFFFFFFFFFF / mult { return .Ok(0x7FFFFFFFFFFFFFFF) }
+	.Ok(val * mult)
+}
+
+// ============================================================================
+// 5-Byte Length-Prefixed Message Framing
+// ============================================================================
+
+/// A single decoded gRPC Length-Prefixed-Message frame.
+pub struct GrpcFrame {
+	pub compressed: Bool
+	pub data: List[U8]
+}
+
+/// Encodes a single gRPC Length-Prefixed-Message (`compressedFlag: U8` + `4-byte BE length` + `payload`).
+pub fun EncodeGrpcFrame(compressed: Bool, payload: List[U8]) -> List[U8] {
+	let out: List[U8] = []
+	out.Push(if compressed { 1u8 } else { 0u8 })
+	AppendU32BE(out, payload.Len() as U32)
+	var i: I64 = 0
+	for i < payload.Len() {
+		out.Push(payload[i])
+		i += 1
+	}
+	out
+}
+
+/// Encodes a single uncompressed gRPC message payload (`flag = 0`).
+pub fun EncodeGrpcMessage(payload: List[U8]) -> List[U8] {
+	EncodeGrpcFrame(false, payload)
+}
+
+/// Encodes zero or more uncompressed gRPC messages into a concatenated Length-Prefixed-Message stream.
+pub fun EncodeGrpcMessages(messages: List[List[U8]]) -> List[U8] {
+	let out: List[U8] = []
+	var i: I64 = 0
+	for i < messages.Len() {
+		let msg = messages[i]
+		out.Push(0u8)
+		AppendU32BE(out, msg.Len() as U32)
+		var j: I64 = 0
+		for j < msg.Len() {
+			out.Push(msg[j])
+			j += 1
+		}
+		i += 1
+	}
+	out
+}
+
+/// Decodes one 5-byte length-prefixed gRPC frame starting at `data[offset]`, enforcing `maxMessageSize`.
+/// Returns `(frame, nextOffset)`.
+pub fun DecodeGrpcFrameAt(data: List[U8], offset: I64, maxMessageSize: I64) -> struct(GrpcFrame, I64) ! GrpcError {
+	if offset + GRPC_FRAME_HEADER_LEN > data.Len() {
+		return .Err(GrpcError.Internal("truncated gRPC 5-byte message header"))
+	}
+	let flag = data[offset]
+	if flag != 0u8 && flag != 1u8 {
+		return .Err(GrpcError.Internal("invalid gRPC compressed flag: " + I64ToString(flag as I64)))
+	}
+	let msgLen = ReadU32BE(data, offset + 1) as I64
+	let limit = if maxMessageSize > 0 { maxMessageSize } else { GRPC_DEFAULT_MAX_MESSAGE_SIZE }
+	if msgLen > limit {
+		return .Err(GrpcError.ResourceExhausted("gRPC message size " + I64ToString(msgLen) + " exceeds limit " + I64ToString(limit)))
+	}
+	let bodyStart = offset + GRPC_FRAME_HEADER_LEN
+	let bodyEnd = bodyStart + msgLen
+	if bodyEnd > data.Len() {
+		return .Err(GrpcError.Internal("truncated gRPC message body"))
+	}
+	let payload = SliceListU8(data, bodyStart, bodyEnd)
+	.Ok(.(GrpcFrame{ compressed: flag == 1u8; data: payload }, bodyEnd))
+}
+
+/// Decodes one 5-byte length-prefixed gRPC frame from the beginning of `data`.
+pub fun DecodeGrpcFrame(data: List[U8], maxMessageSize: I64) -> struct(GrpcFrame, I64) ! GrpcError {
+	DecodeGrpcFrameAt(data, 0, maxMessageSize)
+}
+
+/// Decodes all consecutive uncompressed gRPC messages from a DATA stream buffer, enforcing `maxMessageSize`.
+pub fun DecodeGrpcMessages(data: List[U8], maxMessageSize: I64) -> List[List[U8]] ! GrpcError {
+	let out: List[List[U8]] = []
+	var offset: I64 = 0
+	for offset < data.Len() {
+		let res = try DecodeGrpcFrameAt(data, offset, maxMessageSize)
+		let frame = res.0
+		if frame.compressed {
+			return .Err(GrpcError.Unimplemented("compressed gRPC messages are not supported without a configured codec"))
+		}
+		out.Push(frame.data)
+		offset = res.1
+	}
+	.Ok(out)
+}
+
+// ============================================================================
+// High-Level GrpcRequest & GrpcResponse + HTTP/2 Wire Conversion
+// ============================================================================
+
+/// A gRPC request delivered to server handlers or sent via batch client APIs.
+pub struct GrpcRequest {
+	pub path: String
+	pub payload: List[U8]
+	pub messages: List[List[U8]]
+	pub metadata: Metadata
+	pub timeoutNs: I64
+}
+
+def GrpcRequest {
+	/// Creates a unary `GrpcRequest` for `path` with raw message bytes (e.g. protobuf wire bytes) and metadata.
+	pub fun Unary(path: String, payload: List[U8], metadata: Metadata) -> GrpcRequest {
+		GrpcRequest{
+			path: path
+			payload: payload
+			messages: [payload]
+			metadata: metadata
+			timeoutNs: 0
+		}
+	}
+
+	/// Creates a client-streaming `GrpcRequest` carrying multiple raw message payloads.
+
+	pub fun Stream(path: String, messages: List[List[U8]], metadata: Metadata) -> GrpcRequest {
+		let first: List[U8] = if messages.Len() > 0 { messages[0] } else { [] }
+		GrpcRequest{
+			path: path
+			payload: first
+			messages: messages
+			metadata: metadata
+			timeoutNs: 0
+		}
+	}
+}
+
+/// A gRPC response returned by handlers and received by `GrpcClient`.
+pub struct GrpcResponse {
+	pub status: GrpcStatus
+	pub message: String
+	pub payload: List[U8]
+	pub messages: List[List[U8]]
+	pub headers: Metadata
+	pub trailers: Metadata
+}
+
+def GrpcResponse {
+	/// Creates a successful unary `GrpcResponse` with a single payload.
+	pub fun Ok(payload: List[U8]) -> GrpcResponse {
+		GrpcResponse{
+			status: .Ok
+			message: ""
+			payload: payload
+			messages: [payload]
+			headers: Metadata.New()
+			trailers: Metadata.New()
+		}
+	}
+
+	/// Creates a successful unary `GrpcResponse` with custom response headers and trailers.
+
+	pub fun OkWithMetadata(payload: List[U8], headers: Metadata, trailers: Metadata) -> GrpcResponse {
+		GrpcResponse{
+			status: .Ok
+			message: ""
+			payload: payload
+			messages: [payload]
+			headers: headers
+			trailers: trailers
+		}
+	}
+
+	/// Creates a successful server-streaming `GrpcResponse` carrying zero or more ordered message payloads.
+
+	pub fun OkStream(messages: List[List[U8]]) -> GrpcResponse {
+		let first: List[U8] = if messages.Len() > 0 { messages[0] } else { [] }
+		GrpcResponse{
+			status: .Ok
+			message: ""
+			payload: first
+			messages: messages
+			headers: Metadata.New()
+			trailers: Metadata.New()
+		}
+	}
+
+	/// Creates a gRPC error response (encoded as Trailers-Only when no headers/messages are present).
+
+	pub fun Error(status: GrpcStatus, message: String) -> GrpcResponse {
+		GrpcResponse{
+			status: status
+			message: message
+			payload: []
+			messages: []
+			headers: Metadata.New()
+			trailers: Metadata.New()
+		}
+	}
+
+	/// Creates a gRPC error response carrying custom trailing metadata.
+
+	pub fun ErrorWithTrailers(status: GrpcStatus, message: String, trailers: Metadata) -> GrpcResponse {
+		GrpcResponse{
+			status: status
+			message: message
+			payload: []
+			messages: []
+			headers: Metadata.New()
+			trailers: trailers
+		}
+	}
+}
+
+/// Checks whether a `content-type` header value is a valid gRPC content type (`application/grpc`,
+/// `application/grpc+proto`, `application/grpc;...`).
+pub fun IsGrpcContentType(ct: String) -> Bool {
+	let lower = AsciiLower(ct)
+	if lower == GRPC_CONTENT_TYPE { return true }
+	if lower.Len() > GRPC_CONTENT_TYPE.Len() && lower.Slice(0, GRPC_CONTENT_TYPE.Len()) == GRPC_CONTENT_TYPE {
+		let sep = lower.ByteAt(GRPC_CONTENT_TYPE.Len())
+		return sep == b'+' || sep == b';'
+	}
+	false
+}
+
+/// Builds the non-pseudo HTTP/2 request headers for a gRPC call (`content-type`, `te`, optional `grpc-timeout`, metadata).
+pub fun BuildGrpcRequestExtraHeaders(metadata: Metadata, timeoutNs: I64) -> List[HpackHeader] {
+	let hdrs: List[HpackHeader] = [HpackHeader.New("content-type", GRPC_CONTENT_TYPE), HpackHeader.New("te", "trailers"), HpackHeader.New("user-agent", "grpc-lin/0.1.0")]
+	if timeoutNs > 0 {
+		hdrs.Push(HpackHeader.New("grpc-timeout", FormatGrpcTimeoutNs(timeoutNs)))
+	}
+	let extra = metadata.ToHpackHeaders()
+	var i: I64 = 0
+	for i < extra.Len() {
+		hdrs.Push(extra[i])
+		i += 1
+	}
+	hdrs
+}
+
+/// Converts a `GrpcResponse` into an HTTP/2 `H2Response` with proper gRPC headers, length-prefixed DATA,
+/// and trailing `HEADERS` (or Trailers-Only for immediate errors without body/headers).
+pub fun GrpcResponseToH2(resp: GrpcResponse) -> H2Response {
+	let statusStr = I64ToString(resp.status.Code())
+	let hasMessages = resp.messages.Len() > 0 || resp.payload.Len() > 0
+	let isTrailersOnly = !resp.status.IsOk() && !hasMessages && resp.headers.IsEmpty()
+
+	if isTrailersOnly {
+		// Trailers-Only response: single HEADERS frame with END_STREAM.
+		let headers: List[HpackHeader] = [HpackHeader.New("content-type", GRPC_CONTENT_TYPE), HpackHeader.New("grpc-status", statusStr)]
+		if resp.message.Len() > 0 {
+			headers.Push(HpackHeader.New("grpc-message", PercentEncodeGrpcMessage(resp.message)))
+		}
+		let trMd = resp.trailers.ToHpackHeaders()
+		var i: I64 = 0
+		for i < trMd.Len() {
+			headers.Push(trMd[i])
+			i += 1
+		}
+		return H2Response.New(200, headers, [], [])
+	}
+
+	let headers: List[HpackHeader] = [HpackHeader.New("content-type", GRPC_CONTENT_TYPE)]
+	let hdrMd = resp.headers.ToHpackHeaders()
+	var i: I64 = 0
+	for i < hdrMd.Len() {
+		headers.Push(hdrMd[i])
+		i += 1
+	}
+
+	let emptyBody: List[U8] = []
+	let body = if resp.messages.Len() > 0 {
+		EncodeGrpcMessages(resp.messages)
+	} else if resp.payload.Len() > 0 {
+		EncodeGrpcMessage(resp.payload)
+	} else {
+		emptyBody
+	}
+
+	let trailers: List[HpackHeader] = [HpackHeader.New("grpc-status", statusStr)]
+	if resp.message.Len() > 0 {
+		trailers.Push(HpackHeader.New("grpc-message", PercentEncodeGrpcMessage(resp.message)))
+	}
+	let trMd = resp.trailers.ToHpackHeaders()
+	var j: I64 = 0
+	for j < trMd.Len() {
+		trailers.Push(trMd[j])
+		j += 1
+	}
+
+	H2Response.New(200, headers, body, trailers)
+}
+
+/// Parses an HTTP/2 `H2Response` into a `GrpcResponse`, decoding `grpc-status`, `grpc-message`,
+/// initial/trailing metadata, and all 5-byte length-prefixed messages.
+pub fun ParseGrpcResponseFromH2(h2Resp: H2Response, maxMessageSize: I64) -> GrpcResponse ! GrpcError {
+	let respHeaders = Metadata.FromHpackHeaders(h2Resp.headers)
+	let respTrailers = if h2Resp.trailers.Len() > 0 {
+		Metadata.FromHpackHeaders(h2Resp.trailers)
+	} else {
+		// In Trailers-Only responses, custom trailers arrive in the initial HEADERS frame.
+		respHeaders
+	}
+
+	var status: GrpcStatus = .Unknown
+	if let .Some(rawStatus) = h2Resp.GetTrailer("grpc-status") {
+		if let .Some(code) = ParseAsciiInt(rawStatus) {
+			status = GrpcStatus.FromCode(code)
+		} else {
+			return .Err(GrpcError.Internal("non-numeric grpc-status header: " + rawStatus))
+		}
+	} else if h2Resp.status != 200 {
+		status = GrpcStatus.FromHttpStatus(h2Resp.status)
+		return .Err(GrpcError.WithTrailers(status, "HTTP status " + I64ToString(h2Resp.status), respTrailers))
+	} else {
+		return .Err(GrpcError.Internal("missing grpc-status trailer in HTTP 200 gRPC response"))
+	}
+
+	let msg = match h2Resp.GetTrailer("grpc-message") {
+
+		.Some(rawMsg) => PercentDecodeGrpcMessage(rawMsg)
+		.None => ""
+	}
+
+	if !status.IsOk() {
+		return .Err(GrpcError.WithTrailers(status, msg, respTrailers))
+	}
+
+	let messages = try DecodeGrpcMessages(h2Resp.body, maxMessageSize)
+	let firstPayload: List[U8] = if messages.Len() > 0 { messages[0] } else { [] }
+	.Ok(GrpcResponse{
+		status: status
+		message: msg
+		payload: firstPayload
+		messages: messages
+		headers: respHeaders
+		trailers: respTrailers
+	})
+}
+
+/// Converts an incoming HTTP/2 `H2Request` into a decoded `GrpcRequest` (validating POST and `application/grpc`).
+pub fun ParseGrpcRequestFromH2(h2Req: H2Request, maxMessageSize: I64) -> GrpcRequest ! GrpcError {
+	if h2Req.method != "POST" {
+		return .Err(GrpcError.InvalidArgument("gRPC requests must use HTTP POST, got " + h2Req.method))
+	}
+	match h2Req.GetHeader("content-type") {
+		.Some(ct) => {
+			if !IsGrpcContentType(ct) {
+				return .Err(GrpcError.InvalidArgument("unsupported content-type: " + ct))
+			}
+		}
+		.None => {
+			return .Err(GrpcError.InvalidArgument("missing content-type header"))
+		}
+	}
+	var timeoutNs: I64 = 0
+	if let .Some(rawTimeout) = h2Req.GetHeader("grpc-timeout") {
+		timeoutNs = try ParseGrpcTimeoutNs(rawTimeout)
+	}
+	let messages = try DecodeGrpcMessages(h2Req.body, maxMessageSize)
+	let firstPayload: List[U8] = if messages.Len() > 0 { messages[0] } else { [] }
+	let metadata = Metadata.FromHpackHeaders(h2Req.headers)
+	.Ok(GrpcRequest{
+		path: h2Req.path
+		payload: firstPayload
+		messages: messages
+		metadata: metadata
+		timeoutNs: timeoutNs
+	})
+}

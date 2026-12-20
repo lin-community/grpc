@@ -1,0 +1,324 @@
+//! Live pure-Lin gRPC client and server over HTTP/2 (`h2c` prior-knowledge) using `std.net`.
+//!
+//! Available on all targets with `BuildTarget.HAS_NET`.
+
+@file:When(BuildTarget.HAS_NET)
+
+pub type GrpcHandler = (GrpcRequest) -> GrpcResponse
+
+/// Type alias for a gRPC RPC handler function.
+
+fun MapH2ErrorToGrpc(err: H2Error) -> GrpcError {
+	match err {
+		.IoError(msg) => GrpcError.Unavailable(msg)
+		.UnexpectedEof => GrpcError.Unavailable("connection closed unexpectedly")
+		.GoAwayReceived(_, code, dbg) => GrpcError.Unavailable("GOAWAY(" + code.Name() + "): " + dbg)
+		.RstStreamReceived(_, code) => {
+			match code {
+				.Cancel => GrpcError.New(.Cancelled, "stream cancelled by peer")
+				.RefusedStream => GrpcError.Unavailable("stream refused by peer")
+				.EnhanceYourCalm => GrpcError.ResourceExhausted("peer requested backoff (ENHANCE_YOUR_CALM)")
+				_ => GrpcError.Internal("stream reset with " + code.Name())
+			}
+		}
+		_ => GrpcError.Internal(err.Message())
+	}
+}
+
+pub struct GrpcClient {
+	h2: H2Client
+	pub maxMessageSize: I64
+	pub defaultTimeoutNs: I64
+}
+
+def GrpcClient {
+	// ============================================================================
+	// GrpcClient
+	// ============================================================================
+
+	/// Pure-Lin gRPC client over HTTP/2 prior-knowledge (`h2c`), operating on raw message bytes (`List[U8]`).
+
+	/// Connects to a gRPC server at `host:port` over HTTP/2 (`h2c`).
+	pub fun Connect(host: String, port: I64) -> GrpcClient ! GrpcError {
+		let client = match H2Client.Connect(host, port) {
+			.Ok(c) => c
+			.Err(e) => {
+				return .Err(MapH2ErrorToGrpc(e))
+			}
+		}
+		.Ok(GrpcClient{
+			h2: client
+			maxMessageSize: GRPC_DEFAULT_MAX_MESSAGE_SIZE
+			defaultTimeoutNs: 0
+		})
+	}
+
+	/// Configures the maximum accepted response message size in bytes.
+
+	pub fun SetMaxMessageSize(var self, maxBytes: I64) {
+		if maxBytes > 0 {
+			self.maxMessageSize = maxBytes
+		}
+	}
+
+	/// Configures a default `grpc-timeout` in nanoseconds applied to outgoing calls (`0` disables).
+
+	pub fun SetTimeoutNs(var self, timeoutNs: I64) {
+		self.defaultTimeoutNs = if timeoutNs > 0 { timeoutNs } else { 0 }
+	}
+
+	/// Executes a unary gRPC call on `path` with raw payload bytes and custom metadata.
+
+	pub fun Unary(var self, path: String, reqBytes: List[U8], metadata: Metadata) -> GrpcResponse ! GrpcError {
+		let extraHdrs = BuildGrpcRequestExtraHeaders(metadata, self.defaultTimeoutNs)
+		let framedBody = EncodeGrpcMessage(reqBytes)
+		let h2Resp = match self.h2.Request("POST", path, extraHdrs, framedBody) {
+			.Ok(r) => r
+			.Err(e) => {
+				return .Err(MapH2ErrorToGrpc(e))
+			}
+		}
+		ParseGrpcResponseFromH2(h2Resp, self.maxMessageSize)
+	}
+
+	/// Executes a server-streaming gRPC call on `path`, returning the full `GrpcResponse` (including `messages`, `headers`, and `trailers`).
+
+	pub fun ServerStreamFull(var self, path: String, reqBytes: List[U8], metadata: Metadata) -> GrpcResponse ! GrpcError {
+		let extraHdrs = BuildGrpcRequestExtraHeaders(metadata, self.defaultTimeoutNs)
+		let framedBody = EncodeGrpcMessage(reqBytes)
+		let h2Resp = match self.h2.Request("POST", path, extraHdrs, framedBody) {
+			.Ok(r) => r
+			.Err(e) => {
+				return .Err(MapH2ErrorToGrpc(e))
+			}
+		}
+		ParseGrpcResponseFromH2(h2Resp, self.maxMessageSize)
+	}
+
+	/// Executes a server-streaming gRPC call on `path`, returning all received message payloads in order.
+
+	pub fun ServerStream(var self, path: String, reqBytes: List[U8], metadata: Metadata) -> List[List[U8]] ! GrpcError {
+		let resp = try self.ServerStreamFull(path, reqBytes, metadata)
+		.Ok(resp.messages)
+	}
+
+	/// Executes a client-streaming gRPC call on `path`, sending all `messages` as length-prefixed frames over one HTTP/2 stream.
+
+	pub fun ClientStream(var self, path: String, messages: List[List[U8]], metadata: Metadata) -> GrpcResponse ! GrpcError {
+		let extraHdrs = BuildGrpcRequestExtraHeaders(metadata, self.defaultTimeoutNs)
+		let sid = match self.h2.OpenStream("POST", path, extraHdrs, false) {
+			.Ok(id) => id
+			.Err(e) => {
+				return .Err(MapH2ErrorToGrpc(e))
+			}
+		}
+		if messages.Len() == 0 {
+			if let .Err(e) = self.h2.conn.SendData(sid, [], true) {
+				return .Err(MapH2ErrorToGrpc(e))
+			}
+		} else {
+			var i: I64 = 0
+			for i < messages.Len() {
+				let framed = EncodeGrpcMessage(messages[i])
+				let isLast = i + 1 >= messages.Len()
+				if let .Err(e) = self.h2.conn.SendData(sid, framed, isLast) {
+					return .Err(MapH2ErrorToGrpc(e))
+				}
+				i += 1
+			}
+		}
+		let resMap = match self.h2.CollectResponses([sid]) {
+			.Ok(m) => m
+			.Err(e) => {
+				return .Err(MapH2ErrorToGrpc(e))
+			}
+		}
+		match resMap.Get(sid) {
+			.Some(h2Resp) => ParseGrpcResponseFromH2(h2Resp, self.maxMessageSize)
+			.None => .Err(GrpcError.Internal("missing response for client-stream RPC"))
+		}
+	}
+
+	/// Multiplexes multiple unary gRPC requests concurrently over the same HTTP/2 TCP connection,
+	/// returning each response (including non-OK gRPC error responses) in the same order as `reqs`.
+
+	pub fun UnaryBatch(var self, reqs: List[GrpcRequest]) -> List[GrpcResponse] ! GrpcError {
+		let sids: List[U32] = []
+		var i: I64 = 0
+		for i < reqs.Len() {
+			let r = reqs[i]
+			let tNs = if r.timeoutNs > 0 { r.timeoutNs } else { self.defaultTimeoutNs }
+			let extraHdrs = BuildGrpcRequestExtraHeaders(r.metadata, tNs)
+			let framed = EncodeGrpcMessage(r.payload)
+			let sid = match self.h2.StartRequest("POST", r.path, extraHdrs, framed) {
+				.Ok(id) => id
+				.Err(e) => {
+					return .Err(MapH2ErrorToGrpc(e))
+				}
+			}
+			sids.Push(sid)
+			i += 1
+		}
+		let resMap = match self.h2.CollectResponses(sids) {
+			.Ok(m) => m
+			.Err(e) => {
+				return .Err(MapH2ErrorToGrpc(e))
+			}
+		}
+		let out: List[GrpcResponse] = []
+		var j: I64 = 0
+		for j < sids.Len() {
+			let sid = sids[j]
+			match resMap.Get(sid) {
+				.Some(h2Resp) => {
+					match ParseGrpcResponseFromH2(h2Resp, self.maxMessageSize) {
+						.Ok(resp) => out.Push(resp)
+						.Err(ge) => out.Push(GrpcResponse.ErrorWithTrailers(ge.status, ge.message, ge.trailers))
+					}
+				}
+				.None => {
+					return .Err(GrpcError.Internal("missing multiplexed response for stream " + I64ToString(sid as I64)))
+				}
+			}
+			j += 1
+		}
+		.Ok(out)
+	}
+
+	/// Gracefully shuts down and closes the underlying HTTP/2 connection.
+
+	pub fun Close(var self) {
+		self.h2.Close()
+	}
+}
+
+struct GrpcRoute {
+	path: String
+	handler: GrpcHandler
+}
+
+// ============================================================================
+// GrpcServer
+// ============================================================================
+
+fun CloneGrpcRoutes(routes: List[GrpcRoute]) -> List[GrpcRoute] {
+	let out: List[GrpcRoute] = []
+	var i: I64 = 0
+	for i < routes.Len() {
+		out.Push(routes[i])
+		i += 1
+	}
+	out
+}
+
+fun DispatchGrpcH2Request(routes: List[GrpcRoute], maxMessageSize: I64, h2Req: H2Request) -> H2Response {
+	let grpcReq = match ParseGrpcRequestFromH2(h2Req, maxMessageSize) {
+		.Ok(r) => r
+		.Err(ge) => {
+			return GrpcResponseToH2(GrpcResponse.Error(ge.status, ge.message))
+		}
+	}
+	var i: I64 = 0
+	for i < routes.Len() {
+		if routes[i].path == grpcReq.path {
+			let handler = routes[i].handler
+			let resp = handler(grpcReq)
+			return GrpcResponseToH2(resp)
+		}
+		i += 1
+	}
+	GrpcResponseToH2(GrpcResponse.Error(.Unimplemented, "method not found: " + grpcReq.path))
+}
+
+pub struct GrpcServer {
+	h2: H2Server
+	routes: List[GrpcRoute]
+	pub maxMessageSize: I64
+}
+
+def GrpcServer {
+	/// Pure-Lin gRPC server over HTTP/2 prior-knowledge (`h2c`).
+
+	/// Binds and listens for incoming gRPC over HTTP/2 (`h2c`) connections on `host:port` (`0` for ephemeral port).
+	pub fun Bind(host: String, port: I64) -> GrpcServer ! GrpcError {
+		let srv = match H2Server.Bind(host, port) {
+			.Ok(s) => s
+			.Err(e) => {
+				return .Err(MapH2ErrorToGrpc(e))
+			}
+		}
+		.Ok(GrpcServer{ h2: srv; routes: []; maxMessageSize: GRPC_DEFAULT_MAX_MESSAGE_SIZE })
+	}
+
+	/// Returns the actual bound TCP port.
+
+	pub fun Port(self) -> I64 {
+		self.h2.Port()
+	}
+
+	/// Configures the maximum accepted request message size in bytes.
+
+	pub fun SetMaxMessageSize(var self, maxBytes: I64) {
+		if maxBytes > 0 {
+			self.maxMessageSize = maxBytes
+		}
+	}
+
+	fun RegisterRoute(var self, path: String, handler: GrpcHandler) {
+		var i: I64 = 0
+		for i < self.routes.Len() {
+			if self.routes[i].path == path {
+				self.routes[i] = GrpcRoute{ path: path; handler: handler }
+				return
+			}
+			i += 1
+		}
+		self.routes.Push(GrpcRoute{ path: path; handler: handler })
+	}
+
+	/// Registers a unary RPC handler at `path` (e.g. `"/pkg.Service/Method"`).
+
+	pub fun RegisterUnary(var self, path: String, handler: GrpcHandler) {
+		self.RegisterRoute(path, handler)
+	}
+
+	/// Registers a server-streaming RPC handler at `path`.
+
+	pub fun RegisterServerStream(var self, path: String, handler: GrpcHandler) {
+		self.RegisterRoute(path, handler)
+	}
+
+	/// Registers a client-streaming RPC handler at `path`.
+
+	pub fun RegisterClientStream(var self, path: String, handler: GrpcHandler) {
+		self.RegisterRoute(path, handler)
+	}
+
+	/// Accepts and serves all multiplexed RPCs on a single client HTTP/2 connection until EOF or `GOAWAY`.
+
+	pub fun ServeOne(self) -> Unit ! GrpcError {
+		let routesSnapshot = CloneGrpcRoutes(self.routes)
+		let maxSize = self.maxMessageSize
+		match self.h2.ServeOne((req: H2Request) => { DispatchGrpcH2Request(routesSnapshot, maxSize, req) }) {
+			.Ok(_) => .Ok(.())
+			.Err(e) => .Err(MapH2ErrorToGrpc(e))
+		}
+	}
+
+	/// Accepts and serves incoming gRPC connections concurrently until `Close()` is called.
+
+	pub fun Serve(self) -> Unit ! GrpcError {
+		let routesSnapshot = CloneGrpcRoutes(self.routes)
+		let maxSize = self.maxMessageSize
+		match self.h2.Serve((req: H2Request) => { DispatchGrpcH2Request(routesSnapshot, maxSize, req) }) {
+			.Ok(_) => .Ok(.())
+			.Err(e) => .Err(MapH2ErrorToGrpc(e))
+		}
+	}
+
+	/// Closes the listening socket (idempotent).
+
+	pub fun Close(var self) {
+		self.h2.Close()
+	}
+}

@@ -1,0 +1,962 @@
+@file:When(BuildTarget.IS_TEST)
+
+import std.encoding
+import std.testing
+
+fun HexBytes(hex: String) -> List[U8] {
+	let sb = StringBuilder.New()
+	var i: I64 = 0
+	for i < hex.Len() {
+		let b = hex.ByteAt(i)
+		if b != b' ' && b != b'\n' && b != b'\r' && b != b'\t' {
+			sb.AppendByte(b)
+		}
+		i += 1
+	}
+	match encoding.HexDecode(sb.Build()) {
+		.Ok(raw) => StringToBytes(raw)
+		.Err(_) => []
+	}
+}
+
+fun BytesToHex(data: List[U8]) -> String {
+	encoding.HexEncode(BytesToString(data))
+}
+
+fun AssertBytesEq(t: ^testing.Test, got: List[U8], expected: List[U8], label: String) {
+	t.Assert(BytesToHex(got) == BytesToHex(expected), label + ": got " + BytesToHex(got) + ", want " + BytesToHex(expected))
+}
+
+fun AssertHeader(t: ^testing.Test, h: HpackHeader, name: String, value: String) {
+	t.Equal(h.name, name)
+	t.Equal(h.value, value)
+}
+
+// ============================================================================
+// RFC 7541 Appendix C HPACK Official Test Vectors
+// ============================================================================
+
+@Test
+fun TestHpackPrefixIntegersRfc7541C1(t: ^testing.Test) {
+	// C.1.1: Encoding 10 using a 5-bit prefix -> 0x0a
+	let b1: List[U8] = []
+	EncodePrefixInt(b1, 5, 0x00u8, 10)
+	AssertBytesEq(t, b1, HexBytes("0a"), "C.1.1")
+	match DecodePrefixInt(b1, 0, 5) {
+		.Ok(r) => {
+			t.Equal(r.0, 10)
+			t.Equal(r.1, 1)
+		}
+		.Err(e) => t.Fail(e.Message())
+	}
+
+	// C.1.2: Encoding 1337 using a 5-bit prefix -> 1f 9a 0a
+	let b2: List[U8] = []
+	EncodePrefixInt(b2, 5, 0x00u8, 1337)
+	AssertBytesEq(t, b2, HexBytes("1f9a0a"), "C.1.2")
+	match DecodePrefixInt(b2, 0, 5) {
+		.Ok(r) => {
+			t.Equal(r.0, 1337)
+			t.Equal(r.1, 3)
+		}
+		.Err(e) => t.Fail(e.Message())
+	}
+
+	// C.1.3: Encoding 42 starting at an octet boundary (8-bit prefix) -> 2a
+	let b3: List[U8] = []
+	EncodePrefixInt(b3, 8, 0x00u8, 42)
+	AssertBytesEq(t, b3, HexBytes("2a"), "C.1.3")
+	match DecodePrefixInt(b3, 0, 8) {
+		.Ok(r) => {
+			t.Equal(r.0, 42)
+			t.Equal(r.1, 1)
+		}
+		.Err(e) => t.Fail(e.Message())
+	}
+}
+
+@Test
+fun TestHpackRfc7541AppendixC2(t: ^testing.Test) {
+	// C.2.1: Literal Header Field with Indexing
+	var d1 = HpackDecoder.New()
+	match d1.Decode(HexBytes("400a 6375 7374 6f6d 2d6b 6579 0d63 7573 746f 6d2d 6865 6164 6572")) {
+		.Ok(hs) => {
+			t.Equal(hs.Len(), 1)
+			AssertHeader(t, hs[0], "custom-key", "custom-header")
+			t.Equal(d1.DynamicTableLen(), 1)
+			t.Equal(d1.DynamicTableSize(), 55)
+		}
+		.Err(e) => t.Fail("C.2.1 decode failed: " + e.Message())
+	}
+
+	// C.2.2: Literal Header Field without Indexing
+	var d2 = HpackDecoder.New()
+	match d2.Decode(HexBytes("040c 2f73 616d 706c 652f 7061 7468")) {
+		.Ok(hs) => {
+			t.Equal(hs.Len(), 1)
+			AssertHeader(t, hs[0], ":path", "/sample/path")
+			t.Equal(d2.DynamicTableLen(), 0)
+			t.Equal(d2.DynamicTableSize(), 0)
+		}
+		.Err(e) => t.Fail("C.2.2 decode failed: " + e.Message())
+	}
+
+	// C.2.3: Literal Header Field Never Indexed
+	var d3 = HpackDecoder.New()
+	match d3.Decode(HexBytes("1008 7061 7373 776f 7264 0673 6563 7265 74")) {
+		.Ok(hs) => {
+			t.Equal(hs.Len(), 1)
+			AssertHeader(t, hs[0], "password", "secret")
+			t.Equal(d3.DynamicTableLen(), 0)
+		}
+		.Err(e) => t.Fail("C.2.3 decode failed: " + e.Message())
+	}
+
+	// C.2.4: Indexed Header Field
+	var d4 = HpackDecoder.New()
+	match d4.Decode(HexBytes("82")) {
+		.Ok(hs) => {
+			t.Equal(hs.Len(), 1)
+			AssertHeader(t, hs[0], ":method", "GET")
+			t.Equal(d4.DynamicTableLen(), 0)
+		}
+		.Err(e) => t.Fail("C.2.4 decode failed: " + e.Message())
+	}
+}
+
+@Test
+fun TestHpackRfc7541AppendixC3NoHuffman(t: ^testing.Test) {
+	var dec = HpackDecoder.New()
+	var enc = HpackEncoder.New()
+	enc.SetUseHuffman(false)
+
+	// C.3.1 First Request
+	let w1 = HexBytes("8286 8441 0f77 7777 2e65 7861 6d70 6c65 2e63 6f6d")
+	let r1 = match dec.Decode(w1) {
+		.Ok(hs) => hs
+		.Err(e) => {
+			t.Fail("C.3.1: " + e.Message())
+			return
+		}
+	}
+	t.Equal(r1.Len(), 4)
+	AssertHeader(t, r1[0], ":method", "GET")
+	AssertHeader(t, r1[1], ":scheme", "http")
+	AssertHeader(t, r1[2], ":path", "/")
+	AssertHeader(t, r1[3], ":authority", "www.example.com")
+	t.Equal(dec.DynamicTableSize(), 57)
+	AssertBytesEq(t, enc.Encode(r1), w1, "C.3.1 re-encode")
+
+	// C.3.2 Second Request
+	let w2 = HexBytes("8286 84be 5808 6e6f 2d63 6163 6865")
+	let r2 = match dec.Decode(w2) {
+		.Ok(hs) => hs
+		.Err(e) => {
+			t.Fail("C.3.2: " + e.Message())
+			return
+		}
+	}
+	t.Equal(r2.Len(), 5)
+	AssertHeader(t, r2[3], ":authority", "www.example.com")
+	AssertHeader(t, r2[4], "cache-control", "no-cache")
+	t.Equal(dec.DynamicTableSize(), 110)
+	AssertBytesEq(t, enc.Encode(r2), w2, "C.3.2 re-encode")
+
+	// C.3.3 Third Request
+	let w3 = HexBytes("8287 85bf 400a 6375 7374 6f6d 2d6b 6579 0c63 7573 746f 6d2d 7661 6c75 65")
+	let r3 = match dec.Decode(w3) {
+		.Ok(hs) => hs
+		.Err(e) => {
+			t.Fail("C.3.3: " + e.Message())
+			return
+		}
+	}
+	t.Equal(r3.Len(), 5)
+	AssertHeader(t, r3[1], ":scheme", "https")
+	AssertHeader(t, r3[2], ":path", "/index.html")
+	AssertHeader(t, r3[4], "custom-key", "custom-value")
+	t.Equal(dec.DynamicTableSize(), 164)
+	AssertBytesEq(t, enc.Encode(r3), w3, "C.3.3 re-encode")
+}
+
+@Test
+fun TestHpackRfc7541AppendixC4WithHuffman(t: ^testing.Test) {
+	var dec = HpackDecoder.New()
+	var enc = HpackEncoder.New()
+	enc.SetUseHuffman(true)
+
+	// C.4.1 First Request
+	let w1 = HexBytes("8286 8441 8cf1 e3c2 e5f2 3a6b a0ab 90f4 ff")
+	let r1 = match dec.Decode(w1) {
+		.Ok(hs) => hs
+		.Err(e) => {
+			t.Fail("C.4.1: " + e.Message())
+			return
+		}
+	}
+	t.Equal(r1.Len(), 4)
+	AssertHeader(t, r1[3], ":authority", "www.example.com")
+	t.Equal(dec.DynamicTableSize(), 57)
+	AssertBytesEq(t, enc.Encode(r1), w1, "C.4.1 Huffman re-encode")
+
+	// C.4.2 Second Request
+	let w2 = HexBytes("8286 84be 5886 a8eb 1064 9cbf")
+	let r2 = match dec.Decode(w2) {
+		.Ok(hs) => hs
+		.Err(e) => {
+			t.Fail("C.4.2: " + e.Message())
+			return
+		}
+	}
+	t.Equal(r2.Len(), 5)
+	AssertHeader(t, r2[4], "cache-control", "no-cache")
+	t.Equal(dec.DynamicTableSize(), 110)
+	AssertBytesEq(t, enc.Encode(r2), w2, "C.4.2 Huffman re-encode")
+
+	// C.4.3 Third Request
+	let w3 = HexBytes("8287 85bf 4088 25a8 49e9 5ba9 7d7f 8925 a849 e95b b8e8 b4bf")
+	let r3 = match dec.Decode(w3) {
+		.Ok(hs) => hs
+		.Err(e) => {
+			t.Fail("C.4.3: " + e.Message())
+			return
+		}
+	}
+	t.Equal(r3.Len(), 5)
+	AssertHeader(t, r3[4], "custom-key", "custom-value")
+	t.Equal(dec.DynamicTableSize(), 164)
+	AssertBytesEq(t, enc.Encode(r3), w3, "C.4.3 Huffman re-encode")
+}
+
+@Test
+fun TestHpackRfc7541AppendixC5ResponsesNoHuffman(t: ^testing.Test) {
+	var dec = HpackDecoder.WithMaxTableSize(256)
+	var enc = HpackEncoder.WithMaxTableSize(256)
+	enc.SetUseHuffman(false)
+
+	// C.5.1
+	let w1 = HexBytes("4803 3330 3258 0770 7269 7661 7465 611d 4d6f 6e2c 2032 3120 4f63 7420 3230 3133 2032 303a 3133 3a32 3120 474d 546e 1768 7474 7073 3a2f 2f77 7777 2e65 7861 6d70 6c65 2e63 6f6d")
+	let r1 = match dec.Decode(w1) {
+		.Ok(hs) => hs
+		.Err(e) => {
+			t.Fail("C.5.1: " + e.Message())
+			return
+		}
+	}
+	t.Equal(r1.Len(), 4)
+	AssertHeader(t, r1[0], ":status", "302")
+	AssertHeader(t, r1[1], "cache-control", "private")
+	AssertHeader(t, r1[2], "date", "Mon, 21 Oct 2013 20:13:21 GMT")
+	AssertHeader(t, r1[3], "location", "https://www.example.com")
+	t.Equal(dec.DynamicTableSize(), 222)
+	AssertBytesEq(t, enc.Encode(r1), w1, "C.5.1 re-encode")
+
+	// C.5.2 (evicts :status: 302)
+	let w2 = HexBytes("4803 3330 37c1 c0bf")
+	let r2 = match dec.Decode(w2) {
+		.Ok(hs) => hs
+		.Err(e) => {
+			t.Fail("C.5.2: " + e.Message())
+			return
+		}
+	}
+	AssertHeader(t, r2[0], ":status", "307")
+	AssertHeader(t, r2[1], "cache-control", "private")
+	AssertHeader(t, r2[2], "date", "Mon, 21 Oct 2013 20:13:21 GMT")
+	AssertHeader(t, r2[3], "location", "https://www.example.com")
+	t.Equal(dec.DynamicTableSize(), 222)
+	AssertBytesEq(t, enc.Encode(r2), w2, "C.5.2 re-encode")
+
+	// C.5.3 (multiple evictions)
+	let w3 = HexBytes("88c1 611d 4d6f 6e2c 2032 3120 4f63 7420 3230 3133 2032 303a 3133 3a32 3220 474d 54c0 5a04 677a 6970 7738 666f 6f3d 4153 444a 4b48 514b 425a 584f 5157 454f 5049 5541 5851 5745 4f49 553b 206d 6178 2d61 6765 3d33 3630 303b 2076 6572 7369 6f6e 3d31")
+	let r3 = match dec.Decode(w3) {
+		.Ok(hs) => hs
+		.Err(e) => {
+			t.Fail("C.5.3: " + e.Message())
+			return
+		}
+	}
+	t.Equal(r3.Len(), 6)
+	AssertHeader(t, r3[0], ":status", "200")
+	AssertHeader(t, r3[4], "content-encoding", "gzip")
+	AssertHeader(t, r3[5], "set-cookie", "foo=ASDJKHQKBZXOQWEOPIUAXQWEOIU; max-age=3600; version=1")
+	t.Equal(dec.DynamicTableSize(), 215)
+	t.Equal(dec.DynamicTableLen(), 3)
+	AssertBytesEq(t, enc.Encode(r3), w3, "C.5.3 re-encode")
+}
+
+@Test
+fun TestHpackRfc7541AppendixC6ResponsesWithHuffman(t: ^testing.Test) {
+	var dec = HpackDecoder.WithMaxTableSize(256)
+	var enc = HpackEncoder.WithMaxTableSize(256)
+	enc.SetUseHuffman(true)
+
+	// C.6.1
+	let w1 = HexBytes("4882 6402 5885 aec3 771a 4b61 96d0 7abe 9410 54d4 44a8 2005 9504 0b81 66e0 82a6 2d1b ff6e 919d 29ad 1718 63c7 8f0b 97c8 e9ae 82ae 43d3")
+	let r1 = match dec.Decode(w1) {
+		.Ok(hs) => hs
+		.Err(e) => {
+			t.Fail("C.6.1: " + e.Message())
+			return
+		}
+	}
+	AssertHeader(t, r1[0], ":status", "302")
+	AssertHeader(t, r1[1], "cache-control", "private")
+	AssertHeader(t, r1[2], "date", "Mon, 21 Oct 2013 20:13:21 GMT")
+	AssertHeader(t, r1[3], "location", "https://www.example.com")
+	t.Equal(dec.DynamicTableSize(), 222)
+	AssertBytesEq(t, enc.Encode(r1), w1, "C.6.1 Huffman re-encode")
+
+	// C.6.2
+	let w2 = HexBytes("4883 640e ffc1 c0bf")
+	let r2 = match dec.Decode(w2) {
+		.Ok(hs) => hs
+		.Err(e) => {
+			t.Fail("C.6.2: " + e.Message())
+			return
+		}
+	}
+	AssertHeader(t, r2[0], ":status", "307")
+	t.Equal(dec.DynamicTableSize(), 222)
+	AssertBytesEq(t, enc.Encode(r2), w2, "C.6.2 Huffman re-encode")
+
+	// C.6.3
+	let w3 = HexBytes("88c1 6196 d07a be94 1054 d444 a820 0595 040b 8166 e084 a62d 1bff c05a 839b d9ab 77ad 94e7 821d d7f2 e6c7 b335 dfdf cd5b 3960 d5af 2708 7f36 72c1 ab27 0fb5 291f 9587 3160 65c0 03ed 4ee5 b106 3d50 07")
+	let r3 = match dec.Decode(w3) {
+		.Ok(hs) => hs
+		.Err(e) => {
+			t.Fail("C.6.3: " + e.Message())
+			return
+		}
+	}
+	t.Equal(r3.Len(), 6)
+	AssertHeader(t, r3[0], ":status", "200")
+	AssertHeader(t, r3[4], "content-encoding", "gzip")
+	AssertHeader(t, r3[5], "set-cookie", "foo=ASDJKHQKBZXOQWEOPIUAXQWEOIU; max-age=3600; version=1")
+	t.Equal(dec.DynamicTableSize(), 215)
+	AssertBytesEq(t, enc.Encode(r3), w3, "C.6.3 Huffman re-encode")
+}
+
+@Test
+fun TestHpackHuffmanAll256SymbolsAndStrictErrors(t: ^testing.Test) {
+	// Round-trip all 256 byte values 0x00..0xFF.
+	let allBytes: List[U8] = []
+	var i: I64 = 0
+	for i < 256 {
+		allBytes.Push(i as U8)
+		i += 1
+	}
+	let encoded = HuffmanEncode(allBytes)
+	match HuffmanDecode(encoded) {
+		.Ok(decoded) => AssertBytesEq(t, decoded, allBytes, "all 256 Huffman symbols")
+		.Err(e) => t.Fail("all-256 Huffman decode failed: " + e.Message())
+	}
+
+	// Non-all-1s padding must be rejected (0x00 is '0' = 00000 + 000 invalid padding).
+	if let .Ok(_) = HuffmanDecode([0x00u8]) {
+		t.Fail("expected non-1 Huffman padding to fail")
+	}
+	// Extra 0xFF byte (>7 bits of 1-padding) must be rejected.
+	if let .Ok(_) = HuffmanDecode([0xFFu8]) {
+		t.Fail("expected 8-bit 0xFF Huffman padding to fail")
+	}
+	// Explicit 30-bit EOS symbol (0xFF 0xFF 0xFF 0xFF) must be rejected.
+	if let .Ok(_) = HuffmanDecode([0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8]) {
+		t.Fail("expected explicit EOS symbol in Huffman stream to fail")
+	}
+
+	// Dynamic table size update mid-block and exceeding protocol max must fail.
+	var dec = HpackDecoder.WithMaxTableSize(128)
+	if let .Ok(_) = dec.Decode(HexBytes("8220")) {
+		t.Fail("expected mid-block table size update to fail")
+	}
+	if let .Ok(_) = dec.Decode(HexBytes("3fe101")) {
+		t.Fail("expected table size update exceeding protocol max to fail")
+	}
+	// Valid shrink-then-grow encoder signal.
+	var enc = HpackEncoder.WithMaxTableSize(256)
+	enc.SetMaxTableSize(64)
+	enc.SetMaxTableSize(128)
+	let blk = enc.Encode([HpackHeader.New(":method", "POST")])
+	var dec2 = HpackDecoder.WithMaxTableSize(256)
+	match dec2.Decode(blk) {
+		.Ok(hs) => {
+			t.Equal(hs.Len(), 1)
+			AssertHeader(t, hs[0], ":method", "POST")
+		}
+		.Err(e) => t.Fail("dual size update decode failed: " + e.Message())
+	}
+}
+
+// ============================================================================
+// RFC 9113 HTTP/2 Framing, CONTINUATION Assembly, and Flow Control
+// ============================================================================
+
+@Test
+fun TestHttp2FrameCodecPaddingPriorityAndErrors(t: ^testing.Test) {
+	// Round-trip SETTINGS, PING, GOAWAY, WINDOW_UPDATE, RST_STREAM, PRIORITY.
+	let sf = H2Frame.Settings([H2Setting.New(H2_SETTING_ENABLE_PUSH, 0u32), H2Setting.New(H2_SETTING_MAX_FRAME_SIZE, 32768u32)])
+	let wireS = match EncodeH2Frame(sf) {
+		.Ok(w) => w
+		.Err(e) => {
+			t.Fail(e.Message())
+			return
+		}
+	}
+	match DecodeH2Frame(wireS, H2_DEFAULT_MAX_FRAME_SIZE) {
+		.Ok(res) => {
+			t.Equal(res.1, 9 + 12)
+			t.Assert(res.0.frameType == .Settings)
+			match ParseSettingsPayload(res.0) {
+				.Ok(entries) => {
+					t.Equal(entries.Len(), 2)
+					t.Equal(entries[0].id as I64, H2_SETTING_ENABLE_PUSH as I64)
+					t.Equal(entries[1].value as I64, 32768)
+				}
+				.Err(e) => t.Fail(e.Message())
+			}
+		}
+		.Err(e) => t.Fail(e.Message())
+	}
+
+	// Padded DATA frame stripping.
+	let paddedData = H2Frame.New(.Data, H2_FLAG_PADDED | H2_FLAG_END_STREAM, 1u32, [3u8, b'h', b'i', 0u8, 0u8, 0u8])
+	match ExtractDataPayload(paddedData) {
+		.Ok(p) => t.Equal(BytesToString(p), "hi")
+		.Err(e) => t.Fail(e.Message())
+	}
+
+	// Padded + Priority HEADERS frame stripping.
+	let hdrPayload: List[U8] = [2u8, 0x80u8, 0x00u8, 0x00u8, 0x01u8, 16u8, 0x82u8, 0u8, 0u8]
+	// padLen = 2
+	// exclusive dep on stream 1, weight 16
+	// HPACK indexed :method GET
+	// 2 bytes padding
+	let paddedPrioHdr = H2Frame.New(.Headers, H2_FLAG_PADDED | H2_FLAG_PRIORITY | H2_FLAG_END_HEADERS, 3u32, hdrPayload)
+	match ExtractHeaderBlockFragment(paddedPrioHdr) {
+		.Ok(frag) => AssertBytesEq(t, frag, [0x82u8], "stripped HEADERS fragment")
+		.Err(e) => t.Fail(e.Message())
+	}
+
+	// Self-dependency in PRIORITY HEADERS must fail.
+	let selfDep = H2Frame.New(.Headers, H2_FLAG_PRIORITY | H2_FLAG_END_HEADERS, 1u32, [0u8, 0u8, 0u8, 1u8, 16u8, 0x82u8])
+	if let .Ok(_) = ExtractHeaderBlockFragment(selfDep) {
+		t.Fail("expected self-dependency HEADERS to fail")
+	}
+
+	// WINDOW_UPDATE with increment 0 must fail.
+	let badWu = H2Frame.WindowUpdate(0u32, 0u32)
+	if let .Ok(_) = ParseWindowUpdatePayload(badWu) {
+		t.Fail("expected WINDOW_UPDATE(0) to fail")
+	}
+
+	// GOAWAY round-trip.
+	let ga = H2Frame.GoAway(7u32, .EnhanceYourCalm, "slow down")
+	match ParseGoAwayPayload(ga) {
+		.Ok(info) => {
+			t.Equal(info.lastStreamId as I64, 7)
+			t.Assert(info.errorCode == .EnhanceYourCalm)
+			t.Equal(info.debugData, "slow down")
+		}
+		.Err(e) => t.Fail(e.Message())
+	}
+}
+
+@Test
+fun TestHttp2ContinuationAssemblyAndFlowControl(t: ^testing.Test) {
+	var enc = HpackEncoder.New()
+	let fullBlock = enc.Encode([HpackHeader.New(":method", "POST"), HpackHeader.New(":path", "/pkg.Echo/Say"), HpackHeader.New("content-type", "application/grpc")])
+	let p1 = SliceListU8(fullBlock, 0, 3)
+	let p2 = SliceListU8(fullBlock, 3, 7)
+	let p3 = SliceListU8(fullBlock, 7, fullBlock.Len())
+
+	var assembler = H2HeaderAssembler.New()
+	match assembler.Feed(H2Frame.Headers(5u32, p1, true, false)) {
+		.Ok(.None) => t.Assert(assembler.IsInProgress())
+		_ => t.Fail("expected in-progress after initial HEADERS")
+	}
+	// Interleaved PING during CONTINUATION must fail per RFC 9113 §6.10.
+	if let .Ok(_) = assembler.Feed(H2Frame.Ping([1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8], false)) {
+		t.Fail("expected interleaved PING during CONTINUATION to fail")
+	}
+	// Mismatched streamId CONTINUATION must fail.
+	if let .Ok(_) = assembler.Feed(H2Frame.Continuation(7u32, p2, false)) {
+		t.Fail("expected mismatched streamId CONTINUATION to fail")
+	}
+	match assembler.Feed(H2Frame.Continuation(5u32, p2, false)) {
+		.Ok(.None) => t.Assert(assembler.IsInProgress())
+		_ => t.Fail("expected in-progress after middle CONTINUATION")
+	}
+	match assembler.Feed(H2Frame.Continuation(5u32, p3, true)) {
+		.Ok(.Some(done)) => {
+			t.Equal(done.streamId as I64, 5)
+			t.Assert(done.endStream)
+			t.Assert(!assembler.IsInProgress())
+			AssertBytesEq(t, done.block, fullBlock, "reassembled CONTINUATION block")
+		}
+		_ => t.Fail("expected assembled header block on final CONTINUATION")
+	}
+
+	// Flow control window tracking & auto-replenishment.
+	var fc = H2FlowControl.New()
+	t.Equal(fc.connSendWindow, 65535)
+	fc.EnsureStream(1u32)
+	match fc.ConsumeRecvWindow(1u32, 40000) {
+		.Ok(inc) => {
+			t.Equal(inc.0, 40000)
+			t.Equal(inc.1, 40000)
+			t.Equal(fc.connRecvWindow, 65535)
+		}
+		.Err(e) => t.Fail(e.Message())
+	}
+	// Overflow above 2^31-1 must fail with FlowControlError.
+	if let .Ok(_) = fc.ApplySendWindowUpdate(0u32, H2_MAX_WINDOW_SIZE) {
+		t.Fail("expected connection send window overflow to fail")
+	}
+	// SETTINGS_INITIAL_WINDOW_SIZE adjustment.
+	match fc.OnPeerInitialWindowSize(100000) {
+		.Ok(_) => t.Equal(fc.StreamSendWindow(1u32), 100000)
+		.Err(e) => t.Fail(e.Message())
+	}
+}
+
+// ============================================================================
+// gRPC Framing, Status Codes, Percent-Encoding, Timeout, Metadata
+// ============================================================================
+
+@Test
+fun TestGrpcFramingStatusTimeoutAndMetadata(t: ^testing.Test) {
+	// All 17 canonical status codes round-trip.
+	var code: I64 = 0
+	for code <= 16 {
+		let st = GrpcStatus.FromCode(code)
+		t.Equal(st.Code(), code)
+		t.Assert(st.Name().Len() > 0)
+		code += 1
+	}
+	t.Assert(GrpcStatus.FromCode(99) == .Unknown)
+	t.Assert(GrpcStatus.FromHttpStatus(404) == .Unimplemented)
+	t.Assert(GrpcStatus.FromHttpStatus(503) == .Unavailable)
+
+	// grpc-message percent encoding & decoding (ASCII + % + newline + UTF-8).
+	let origMsg = "item 100% missing: 你好\nline2"
+	let encMsg = PercentEncodeGrpcMessage(origMsg)
+	t.Assert(!encMsg.Contains("\n"))
+	t.Assert(encMsg.Contains("%25"))
+	t.Equal(PercentDecodeGrpcMessage(encMsg), origMsg)
+
+	// grpc-timeout formatting & parsing across all 6 units.
+	t.Equal(FormatGrpcTimeoutNs(500), "500n")
+	t.Equal(FormatGrpcTimeoutNs(250000000), "250000u")
+	t.Equal(FormatGrpcTimeoutNs(150000000000), "150000m")
+	match ParseGrpcTimeoutNs("2H") {
+		.Ok(ns) => t.Equal(ns, 7200000000000)
+		.Err(e) => t.Fail(e.Format())
+	}
+	match ParseGrpcTimeoutNs("3M") {
+		.Ok(ns) => t.Equal(ns, 180000000000)
+		.Err(e) => t.Fail(e.Format())
+	}
+	match ParseGrpcTimeoutNs("5S") {
+		.Ok(ns) => t.Equal(ns, 5000000000)
+		.Err(e) => t.Fail(e.Format())
+	}
+	match ParseGrpcTimeoutNs("150m") {
+		.Ok(ns) => t.Equal(ns, 150000000)
+		.Err(e) => t.Fail(e.Format())
+	}
+	match ParseGrpcTimeoutNs("42u") {
+		.Ok(ns) => t.Equal(ns, 42000)
+		.Err(e) => t.Fail(e.Format())
+	}
+	match ParseGrpcTimeoutNs("99n") {
+		.Ok(ns) => t.Equal(ns, 99)
+		.Err(e) => t.Fail(e.Format())
+	}
+	if let .Ok(_) = ParseGrpcTimeoutNs("12X") {
+		t.Fail("expected invalid timeout unit X to fail")
+	}
+
+	// Metadata ASCII multi-value + -bin Base64 with arbitrary binary bytes.
+	var md = Metadata.New()
+	md.Append("X-Request-Id", "req-1")
+	md.Append("x-request-id", "req-2")
+	let binVal: List[U8] = [0x00u8, 0x01u8, 0x7Fu8, 0x80u8, 0xFEu8, 0xFFu8]
+	md.SetBin("trace-token", binVal)
+	t.Equal(md.GetAll("x-request-id").Len(), 2)
+	match md.GetBin("trace-token-bin") {
+		.Some(got) => AssertBytesEq(t, got, binVal, "-bin metadata round-trip")
+		.None => t.Fail("missing -bin metadata")
+	}
+
+	// 5-byte gRPC message framing (multi-message + size limit guard).
+	let m1 = StringToBytes("hello")
+	let m2: List[U8] = []
+	let m3: List[U8] = [0x08u8, 0x96u8, 0x01u8]
+	let streamBytes = EncodeGrpcMessages([m1, m2, m3])
+	t.Equal(streamBytes.Len(), 5 + 5 + 5 + 0 + 5 + 3)
+	match DecodeGrpcMessages(streamBytes, 1024) {
+		.Ok(msgs) => {
+			t.Equal(msgs.Len(), 3)
+			AssertBytesEq(t, msgs[0], m1, "msg 0")
+			AssertBytesEq(t, msgs[1], m2, "msg 1")
+			AssertBytesEq(t, msgs[2], m3, "msg 2")
+		}
+		.Err(e) => t.Fail(e.Format())
+	}
+	// Exceeding maxMessageSize returns ResourceExhausted.
+	match DecodeGrpcMessages(streamBytes, 4) {
+		.Ok(_) => t.Fail("expected ResourceExhausted for oversized message")
+		.Err(e) => t.Assert(e.status == .ResourceExhausted)
+	}
+}
+
+// ============================================================================
+// Live Loopback HTTP/2 + gRPC Client <-> Server Tests
+// ============================================================================
+
+@When(BuildTarget.HAS_NET)
+@Test
+fun TestHttp2LoopbackLargeFlowControlAndMultiplexing(t: ^testing.Test) {
+	var srv = match H2Server.Bind("127.0.0.1", 0) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail(e.Message())
+			return
+		}
+	}
+	defer {
+		srv.Close()
+	}
+	let port = srv.Port()
+
+	let serverTask = spawn {
+
+		_ = srv.ServeOne((req: H2Request) => {
+
+			let hdrs: List[HpackHeader] = [HpackHeader.New("content-type", "application/octet-stream"), HpackHeader.New("x-echo-path", req.path)]
+			let trailers: List[HpackHeader] = [HpackHeader.New("x-body-len", I64ToString(req.body.Len()))]
+			H2Response.New(200, hdrs, req.body, trailers)
+		})
+	}
+
+	var client = match H2Client.Connect("127.0.0.1", port) {
+
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail(e.Message())
+			return
+		}
+	}
+
+	// Send > 70 KiB body (> 65535 default HTTP/2 window) to exercise multi-frame DATA + WINDOW_UPDATE!
+	let bigBody: List[U8] = []
+	var i: I64 = 0
+	for i < 72000 {
+		bigBody.Push((i % 251) as U8)
+		i += 1
+	}
+	match client.Request("POST", "/big", [], bigBody) {
+		.Ok(resp) => {
+			t.Equal(resp.status, 200)
+			t.Equal(resp.body.Len(), 72000)
+			t.Equal(resp.body[71999] as I64, 71999 % 251)
+			match resp.GetTrailer("x-body-len") {
+				.Some(v) => t.Equal(v, "72000")
+				.None => t.Fail("missing x-body-len trailer")
+			}
+		}
+		.Err(e) => t.Fail("big H2 request failed: " + e.Message())
+	}
+
+	// Multiplexed concurrent requests on the same HTTP/2 connection.
+	let s1 = match client.StartRequest("POST", "/m/1", [], StringToBytes("one")) {
+		.Ok(id) => id
+		.Err(e) => {
+			t.Fail(e.Message())
+			return
+		}
+	}
+	let s2 = match client.StartRequest("POST", "/m/2", [], StringToBytes("two")) {
+		.Ok(id) => id
+		.Err(e) => {
+			t.Fail(e.Message())
+			return
+		}
+	}
+	match client.CollectResponses([s1, s2]) {
+		.Ok(m) => {
+			match m.Get(s1) {
+				.Some(r1) => t.Equal(BytesToString(r1.body), "one")
+				.None => t.Fail("missing s1")
+			}
+			match m.Get(s2) {
+				.Some(r2) => t.Equal(BytesToString(r2.body), "two")
+				.None => t.Fail("missing s2")
+			}
+		}
+		.Err(e) => t.Fail("multiplexed collect failed: " + e.Message())
+	}
+
+	client.Close()
+	serverTask.Join()
+}
+
+@When(BuildTarget.HAS_NET)
+@Test
+fun TestGrpcLoopbackUnaryStreamingErrorsAndMultiplexing(t: ^testing.Test) {
+	var srv = match GrpcServer.Bind("127.0.0.1", 0) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail(e.Format())
+			return
+		}
+	}
+	defer {
+		srv.Close()
+	}
+	let port = srv.Port()
+
+	// 1. Unary RPC: echoes raw protobuf-like bytes, verifies ASCII + -bin metadata & grpc-timeout.
+	srv.RegisterUnary("/demo.Greeter/SayHello", (req: GrpcRequest) => {
+		if req.payload.Len() == 0 {
+			var errTr = Metadata.New()
+			errTr.Set("x-err-detail", "empty-payload")
+			return GrpcResponse.ErrorWithTrailers(.InvalidArgument, "payload cannot be empty (100%)", errTr)
+		}
+		var respHdr = Metadata.New()
+		respHdr.Set("x-server", "lin-grpc")
+		if let .Some(tok) = req.metadata.GetBin("auth-bin") {
+			respHdr.SetBin("echo-auth-bin", tok)
+		}
+		var respTr = Metadata.New()
+		respTr.Set("x-timeout-ns", I64ToString(req.timeoutNs))
+		let reply = StringToBytes("hello:" + BytesToString(req.payload))
+		GrpcResponse.OkWithMetadata(reply, respHdr, respTr)
+	})
+
+	// 2. Server-streaming RPC: returns 3 sequential messages.
+	srv.RegisterServerStream("/demo.Greeter/ListReplies", (req: GrpcRequest) => {
+		let prefix = BytesToString(req.payload)
+		GrpcResponse.OkStream([StringToBytes(prefix + "-1"), StringToBytes(prefix + "-2"), StringToBytes(prefix + "-3")])
+	})
+
+	// 3. Client-streaming RPC: concatenates all incoming messages.
+	srv.RegisterClientStream("/demo.Greeter/SumChunks", (req: GrpcRequest) => {
+		let sb = StringBuilder.New()
+		var i: I64 = 0
+		for i < req.messages.Len() {
+			if i > 0 {
+				sb.Append(",")
+			}
+			sb.Append(BytesToString(req.messages[i]))
+			i += 1
+		}
+		GrpcResponse.Ok(StringToBytes(sb.Build()))
+	})
+
+	// 4. NotFound RPC (Trailers-Only response).
+	srv.RegisterUnary("/demo.Greeter/Lookup", (_: GrpcRequest) => { GrpcResponse.Error(.NotFound, "user 你好 not found") })
+
+	let serverTask = spawn {
+
+		_ = srv.ServeOne()
+	}
+
+	var client = match GrpcClient.Connect("127.0.0.1", port) {
+
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail(e.Format())
+			return
+		}
+	}
+
+	client.SetTimeoutNs(2500000000)
+
+	// Test Unary OK with ASCII + -bin metadata.
+	var md = Metadata.New()
+	md.Set("x-trace-id", "abc-123")
+	let binSecret: List[U8] = [0xDEu8, 0xADu8, 0xBEu8, 0xEFu8]
+	md.SetBin("auth", binSecret)
+	match client.Unary("/demo.Greeter/SayHello", StringToBytes("world"), md) {
+		.Ok(resp) => {
+			t.Assert(resp.status == .Ok)
+			t.Equal(BytesToString(resp.payload), "hello:world")
+			match resp.headers.Get("x-server") {
+				.Some(v) => t.Equal(v, "lin-grpc")
+				.None => t.Fail("missing x-server response header")
+			}
+			match resp.headers.GetBin("echo-auth-bin") {
+				.Some(b) => AssertBytesEq(t, b, binSecret, "echoed -bin response header")
+				.None => t.Fail("missing echo-auth-bin header")
+			}
+			match resp.trailers.Get("x-timeout-ns") {
+				.Some(v) => t.Equal(v, "2500000000")
+				.None => t.Fail("missing x-timeout-ns trailer")
+			}
+		}
+		.Err(e) => t.Fail("Unary failed: " + e.Format())
+	}
+
+	// Test Unary InvalidArgument error (Trailers-Only + percent-encoded % + custom error trailer).
+	match client.Unary("/demo.Greeter/SayHello", [], Metadata.New()) {
+		.Ok(_) => t.Fail("expected InvalidArgument error")
+		.Err(e) => {
+			t.Assert(e.status == .InvalidArgument)
+			t.Equal(e.message, "payload cannot be empty (100%)")
+			match e.trailers.Get("x-err-detail") {
+				.Some(v) => t.Equal(v, "empty-payload")
+				.None => t.Fail("missing x-err-detail trailer")
+			}
+		}
+	}
+
+	// Test NotFound error with UTF-8 grpc-message (Trailers-Only).
+	match client.Unary("/demo.Greeter/Lookup", StringToBytes("u1"), Metadata.New()) {
+		.Ok(_) => t.Fail("expected NotFound error")
+		.Err(e) => {
+			t.Assert(e.status == .NotFound)
+			t.Equal(e.message, "user 你好 not found")
+		}
+	}
+
+	// Test Unimplemented for unknown method.
+	match client.Unary("/demo.Unknown/NoSuchMethod", StringToBytes("x"), Metadata.New()) {
+		.Ok(_) => t.Fail("expected Unimplemented error")
+		.Err(e) => {
+			t.Assert(e.status == .Unimplemented)
+		}
+	}
+
+	// Test Server-Streaming RPC.
+	match client.ServerStream("/demo.Greeter/ListReplies", StringToBytes("item"), Metadata.New()) {
+		.Ok(msgs) => {
+			t.Equal(msgs.Len(), 3)
+			t.Equal(BytesToString(msgs[0]), "item-1")
+			t.Equal(BytesToString(msgs[1]), "item-2")
+			t.Equal(BytesToString(msgs[2]), "item-3")
+		}
+		.Err(e) => t.Fail("ServerStream failed: " + e.Format())
+	}
+
+	// Test Client-Streaming RPC.
+	match client.ClientStream("/demo.Greeter/SumChunks", [StringToBytes("a"), StringToBytes("b"), StringToBytes("c")], Metadata.New()) {
+		.Ok(resp) => {
+			t.Assert(resp.status == .Ok)
+			t.Equal(BytesToString(resp.payload), "a,b,c")
+		}
+		.Err(e) => t.Fail("ClientStream failed: " + e.Format())
+	}
+
+	// Test Concurrent Multiplexed Streams (UnaryBatch) on the SAME TCP connection.
+	let batch: List[GrpcRequest] = [GrpcRequest.Unary("/demo.Greeter/SayHello", StringToBytes("s1"), Metadata.New()), GrpcRequest.Unary("/demo.Greeter/Lookup", StringToBytes("s2"), Metadata.New()), GrpcRequest.Unary("/demo.Greeter/SayHello", StringToBytes("s3"), Metadata.New()), GrpcRequest.Unary("/demo.Greeter/SayHello", StringToBytes("s4"), Metadata.New())]
+	match client.UnaryBatch(batch) {
+		.Ok(resps) => {
+			t.Equal(resps.Len(), 4)
+			t.Assert(resps[0].status == .Ok)
+			t.Equal(BytesToString(resps[0].payload), "hello:s1")
+			t.Assert(resps[1].status == .NotFound)
+			t.Assert(resps[2].status == .Ok)
+			t.Equal(BytesToString(resps[2].payload), "hello:s3")
+			t.Assert(resps[3].status == .Ok)
+			t.Equal(BytesToString(resps[3].payload), "hello:s4")
+		}
+		.Err(e) => t.Fail("UnaryBatch failed: " + e.Format())
+	}
+
+	client.Close()
+	serverTask.Join()
+}
+
+@Test
+fun TestHpackIndexingModesAndOversizedEntryEviction(t: ^testing.Test) {
+	var enc = HpackEncoder.WithMaxTableSize(64)
+	let buf: List[U8] = []
+	enc.EncodeHeaderInto(buf, "x-secret", "top-secret", .NeverIndexed, false)
+	enc.EncodeHeaderInto(buf, "x-ephemeral", "no-index", .WithoutIndexing, true)
+	t.Equal(enc.DynamicTableLen(), 0)
+
+	// RFC 7541 §4.4: entry larger than max table size (64) empties table without error.
+	enc.EncodeHeaderInto(buf, "x-k", "v", .Incremental, false)
+	t.Equal(enc.DynamicTableLen(), 1)
+	enc.EncodeHeaderInto(buf, "x-very-long-header-name-exceeding-limit", "x-very-long-header-value-exceeding-limit", .Incremental, false)
+	t.Equal(enc.DynamicTableLen(), 0)
+	t.Equal(enc.DynamicTableSize(), 0)
+
+	var dec = HpackDecoder.WithMaxTableSize(64)
+	match dec.Decode(buf) {
+		.Ok(hs) => {
+			t.Equal(hs.Len(), 4)
+			AssertHeader(t, hs[0], "x-secret", "top-secret")
+			AssertHeader(t, hs[1], "x-ephemeral", "no-index")
+			AssertHeader(t, hs[2], "x-k", "v")
+			AssertHeader(t, hs[3], "x-very-long-header-name-exceeding-limit", "x-very-long-header-value-exceeding-limit")
+			t.Equal(dec.DynamicTableLen(), 0)
+		}
+		.Err(e) => t.Fail("decode failed: " + e.Message())
+	}
+}
+
+@When(BuildTarget.HAS_NET)
+@Test
+fun TestHttp2LoopbackLargeHeadersContinuationAndPing(t: ^testing.Test) {
+	var srv = match H2Server.Bind("127.0.0.1", 0) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail(e.Message())
+			return
+		}
+	}
+	defer {
+		srv.Close()
+	}
+	let port = srv.Port()
+
+	let serverTask = spawn {
+
+		_ = srv.ServeOne((req: H2Request) => {
+
+			let bigVal = match req.GetHeader("x-big-blob") {
+
+				.Some(v) => v
+				.None => ""
+			}
+
+			H2Response.New(200, [], StringToBytes(I64ToString(bigVal.Len())), [])
+		})
+	}
+
+	var client = match H2Client.Connect("127.0.0.1", port) {
+
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail(e.Message())
+			return
+		}
+	}
+
+	// Send a PING before the request (server automatically responds with PING ACK).
+	if let .Err(e) = client.conn.SendPing([1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8]) {
+		t.Fail("SendPing failed: " + e.Message())
+	}
+
+	// Build a > 20 KiB header value so HPACK header block exceeds 16,384-byte MAX_FRAME_SIZE and splits into HEADERS + CONTINUATION!
+	let sb = StringBuilder.New()
+	var i: I64 = 0
+	for i < 24000 {
+		sb.AppendByte((i % 26 + 97) as U8)
+		i += 1
+	}
+	let bigHeaderVal = sb.Build()
+	match client.Request("GET", "/big-hdr", [HpackHeader.New("x-big-blob", bigHeaderVal)], []) {
+		.Ok(resp) => {
+			t.Equal(resp.status, 200)
+			t.Equal(BytesToString(resp.body), "24000")
+		}
+		.Err(e) => t.Fail("big header CONTINUATION request failed: " + e.Message())
+	}
+
+	client.Close()
+	serverTask.Join()
+}

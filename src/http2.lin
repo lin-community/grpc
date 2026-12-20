@@ -1,0 +1,1167 @@
+//! Pure-Lin RFC 9113 HTTP/2 framing, settings, stream state validation, header block assembly, and flow control.
+
+/// RFC 9113 §3.4 HTTP/2 client connection preface (24 octets).
+pub const H2_CLIENT_PREFACE: String = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"
+
+/// Fixed HTTP/2 frame header size in bytes (RFC 9113 §4.1).
+pub const H2_FRAME_HEADER_LEN: I64 = 9
+
+/// Default maximum HTTP/2 frame payload size (16,384 octets, RFC 9113 §6.5.2).
+pub const H2_DEFAULT_MAX_FRAME_SIZE: I64 = 16384
+
+/// Maximum permissible `SETTINGS_MAX_FRAME_SIZE` (16,777,215 octets, RFC 9113 §6.5.2).
+pub const H2_MAX_ALLOWED_FRAME_SIZE: I64 = 16777215
+
+/// Default HTTP/2 flow-control window size (65,535 octets, RFC 9113 §6.9.2).
+pub const H2_DEFAULT_WINDOW_SIZE: I64 = 65535
+
+/// Maximum HTTP/2 flow-control window size (`2^31 - 1`, RFC 9113 §6.9.1).
+pub const H2_MAX_WINDOW_SIZE: I64 = 2147483647
+
+/// HTTP/2 frame flags (RFC 9113 §6).
+pub const H2_FLAG_NONE: U8 = 0x00u8
+pub const H2_FLAG_END_STREAM: U8 = 0x01u8
+pub const H2_FLAG_ACK: U8 = 0x01u8
+pub const H2_FLAG_END_HEADERS: U8 = 0x04u8
+pub const H2_FLAG_PADDED: U8 = 0x08u8
+pub const H2_FLAG_PRIORITY: U8 = 0x20u8
+
+/// RFC 9113 §6.5.2 HTTP/2 SETTINGS parameter identifiers.
+pub const H2_SETTING_HEADER_TABLE_SIZE: U16 = 0x0001u16
+pub const H2_SETTING_ENABLE_PUSH: U16 = 0x0002u16
+pub const H2_SETTING_MAX_CONCURRENT_STREAMS: U16 = 0x0003u16
+pub const H2_SETTING_INITIAL_WINDOW_SIZE: U16 = 0x0004u16
+pub const H2_SETTING_MAX_FRAME_SIZE: U16 = 0x0005u16
+pub const H2_SETTING_MAX_HEADER_LIST_SIZE: U16 = 0x0006u16
+
+/// RFC 9113 §6 HTTP/2 frame types.
+pub enum H2FrameType {
+	Data
+	Headers
+	Priority
+	RstStream
+	Settings
+	PushPromise
+	Ping
+	GoAway
+	WindowUpdate
+	Continuation
+	Unknown(U8)
+}
+
+def H2FrameType {
+	/// Decodes a raw 8-bit HTTP/2 frame type code.
+	pub fun FromU8(raw: U8) -> H2FrameType {
+		match raw as I64 {
+			0x0 => .Data
+			0x1 => .Headers
+			0x2 => .Priority
+			0x3 => .RstStream
+			0x4 => .Settings
+			0x5 => .PushPromise
+			0x6 => .Ping
+			0x7 => .GoAway
+			0x8 => .WindowUpdate
+			0x9 => .Continuation
+			_ => .Unknown(raw)
+		}
+	}
+
+	/// Encodes this frame type as its 8-bit wire code.
+
+	pub fun ToU8(self) -> U8 {
+		match self {
+			.Data => 0x0u8
+			.Headers => 0x1u8
+			.Priority => 0x2u8
+			.RstStream => 0x3u8
+			.Settings => 0x4u8
+			.PushPromise => 0x5u8
+			.Ping => 0x6u8
+			.GoAway => 0x7u8
+			.WindowUpdate => 0x8u8
+			.Continuation => 0x9u8
+			.Unknown(v) => v
+		}
+	}
+
+	/// Returns a human-readable frame type name.
+
+	pub fun Name(self) -> String {
+		match self {
+			.Data => "DATA"
+			.Headers => "HEADERS"
+			.Priority => "PRIORITY"
+			.RstStream => "RST_STREAM"
+			.Settings => "SETTINGS"
+			.PushPromise => "PUSH_PROMISE"
+			.Ping => "PING"
+			.GoAway => "GOAWAY"
+			.WindowUpdate => "WINDOW_UPDATE"
+			.Continuation => "CONTINUATION"
+			.Unknown(v) => "UNKNOWN(" + I64ToString(v as I64) + ")"
+		}
+	}
+}
+
+/// RFC 9113 §7 HTTP/2 error codes (`0x0`..`0xD`).
+pub enum H2ErrorCode {
+	NoError
+	ProtocolError
+	InternalError
+	FlowControlError
+	SettingsTimeout
+	StreamClosed
+	FrameSizeError
+	RefusedStream
+	Cancel
+	CompressionError
+	ConnectError
+	EnhanceYourCalm
+	InadequateSecurity
+	Http11Required
+	Unknown(U32)
+}
+
+def H2ErrorCode {
+	/// Decodes a 32-bit wire error code into `H2ErrorCode`.
+	pub fun FromU32(raw: U32) -> H2ErrorCode {
+		match raw as I64 {
+			0x0 => .NoError
+			0x1 => .ProtocolError
+			0x2 => .InternalError
+			0x3 => .FlowControlError
+			0x4 => .SettingsTimeout
+			0x5 => .StreamClosed
+			0x6 => .FrameSizeError
+			0x7 => .RefusedStream
+			0x8 => .Cancel
+			0x9 => .CompressionError
+			0xA => .ConnectError
+			0xB => .EnhanceYourCalm
+			0xC => .InadequateSecurity
+			0xD => .Http11Required
+			_ => .Unknown(raw)
+		}
+	}
+
+	/// Encodes this error code into its 32-bit wire value.
+
+	pub fun ToU32(self) -> U32 {
+		match self {
+			.NoError => 0x0u32
+			.ProtocolError => 0x1u32
+			.InternalError => 0x2u32
+			.FlowControlError => 0x3u32
+			.SettingsTimeout => 0x4u32
+			.StreamClosed => 0x5u32
+			.FrameSizeError => 0x6u32
+			.RefusedStream => 0x7u32
+			.Cancel => 0x8u32
+			.CompressionError => 0x9u32
+			.ConnectError => 0xAu32
+			.EnhanceYourCalm => 0xBu32
+			.InadequateSecurity => 0xCu32
+			.Http11Required => 0xDu32
+			.Unknown(v) => v
+		}
+	}
+
+	/// Returns the RFC 9113 symbolic name of this error code.
+
+	pub fun Name(self) -> String {
+		match self {
+			.NoError => "NO_ERROR"
+			.ProtocolError => "PROTOCOL_ERROR"
+			.InternalError => "INTERNAL_ERROR"
+			.FlowControlError => "FLOW_CONTROL_ERROR"
+			.SettingsTimeout => "SETTINGS_TIMEOUT"
+			.StreamClosed => "STREAM_CLOSED"
+			.FrameSizeError => "FRAME_SIZE_ERROR"
+			.RefusedStream => "REFUSED_STREAM"
+			.Cancel => "CANCEL"
+			.CompressionError => "COMPRESSION_ERROR"
+			.ConnectError => "CONNECT_ERROR"
+			.EnhanceYourCalm => "ENHANCE_YOUR_CALM"
+			.InadequateSecurity => "INADEQUATE_SECURITY"
+			.Http11Required => "HTTP_1_1_REQUIRED"
+			.Unknown(v) => "UNKNOWN(" + I64ToString(v as I64) + ")"
+		}
+	}
+}
+
+/// Errors produced by HTTP/2 framing, state validation, HPACK, or transport I/O.
+pub enum H2Error {
+	UnexpectedEof
+	InvalidPreface
+	ProtocolError(String)
+	FrameSizeError(String)
+	FlowControlError(String)
+	CompressionError(String)
+	StreamClosed(U32)
+	RstStreamReceived(U32, H2ErrorCode)
+	GoAwayReceived(U32, H2ErrorCode, String)
+	IoError(String)
+}
+
+def H2Error {
+	/// Formats this error into a human-readable string.
+	pub fun Message(self) -> String {
+		match self {
+			.UnexpectedEof => "http2: unexpected EOF"
+			.InvalidPreface => "http2: invalid client connection preface"
+			.ProtocolError(msg) => "http2: protocol error: " + msg
+			.FrameSizeError(msg) => "http2: frame size error: " + msg
+			.FlowControlError(msg) => "http2: flow control error: " + msg
+			.CompressionError(msg) => "http2: compression error: " + msg
+			.StreamClosed(sid) => "http2: stream " + I64ToString(sid as I64) + " is closed"
+			.RstStreamReceived(sid, code) => "http2: stream " + I64ToString(sid as I64) + " reset with " + code.Name()
+			.GoAwayReceived(lastSid, code, dbg) => "http2: GOAWAY(lastStream=" + I64ToString(lastSid as I64) + ", code=" + code.Name() + "): " + dbg
+			.IoError(msg) => "http2: I/O error: " + msg
+		}
+	}
+
+	/// Maps this error to its corresponding RFC 9113 wire `H2ErrorCode`.
+
+	pub fun Code(self) -> H2ErrorCode {
+		match self {
+			.ProtocolError(_) => .ProtocolError
+			.FrameSizeError(_) => .FrameSizeError
+			.FlowControlError(_) => .FlowControlError
+			.CompressionError(_) => .CompressionError
+			.StreamClosed(_) => .StreamClosed
+			.InvalidPreface => .ProtocolError
+			_ => .InternalError
+		}
+	}
+}
+
+def H2Error: ToString {
+	pub fun ToString(self) -> String {
+		self.Message()
+	}
+}
+
+// ============================================================================
+// Big-Endian Helpers
+// ============================================================================
+
+fun AppendU16BE(buf: List[U8], v: U16) {
+	buf.Push((v >> 8u16 & 0xFFu16) as U8)
+	buf.Push((v & 0xFFu16) as U8)
+}
+
+fun AppendU24BE(buf: List[U8], v: I64) {
+	buf.Push((v >> 16 & 0xFF) as U8)
+	buf.Push((v >> 8 & 0xFF) as U8)
+	buf.Push((v & 0xFF) as U8)
+}
+
+fun AppendU32BE(buf: List[U8], v: U32) {
+	buf.Push((v >> 24u32 & 0xFFu32) as U8)
+	buf.Push((v >> 16u32 & 0xFFu32) as U8)
+	buf.Push((v >> 8u32 & 0xFFu32) as U8)
+	buf.Push((v & 0xFFu32) as U8)
+}
+
+fun ReadU16BE(data: List[U8], pos: I64) -> U16 {
+	let b0 = data[pos] as U16
+	let b1 = data[pos + 1] as U16
+	b0 << 8u16 | b1
+}
+
+fun ReadU24BE(data: List[U8], pos: I64) -> I64 {
+	let b0 = data[pos] as I64
+	let b1 = data[pos + 1] as I64
+	let b2 = data[pos + 2] as I64
+	b0 << 16 | b1 << 8 | b2
+}
+
+fun ReadU32BE(data: List[U8], pos: I64) -> U32 {
+	let b0 = data[pos] as U32
+	let b1 = data[pos + 1] as U32
+	let b2 = data[pos + 2] as U32
+	let b3 = data[pos + 3] as U32
+	b0 << 24u32 | b1 << 16u32 | b2 << 8u32 | b3
+}
+
+fun SliceListU8(src: List[U8], start: I64, end: I64) -> List[U8] {
+	let out: List[U8] = []
+	var i = if start < 0 { 0 } else { start }
+	let limit = if end > src.Len() { src.Len() } else { end }
+	for i < limit {
+		out.Push(src[i])
+		i += 1
+	}
+	out
+}
+
+// ============================================================================
+// HTTP/2 Settings
+// ============================================================================
+
+/// A single RFC 9113 §6.5.1 HTTP/2 SETTINGS parameter pair.
+pub struct H2Setting {
+	pub id: U16
+	pub value: U32
+}
+
+def H2Setting {
+	/// Creates a new `H2Setting`.
+	pub fun New(id: U16, value: U32) -> H2Setting {
+		H2Setting{ id: id; value: value }
+	}
+}
+
+/// Active HTTP/2 connection settings negotiated via `SETTINGS` frames.
+pub struct H2Settings {
+	pub headerTableSize: I64
+	pub enablePush: Bool
+	pub maxConcurrentStreams: I64
+	pub initialWindowSize: I64
+	pub maxFrameSize: I64
+	pub maxHeaderListSize: I64
+}
+
+def H2Settings {
+	/// Creates `H2Settings` initialized to RFC 9113 §6.5.2 defaults.
+	pub fun Default() -> H2Settings {
+		H2Settings{
+			headerTableSize: HPACK_DEFAULT_MAX_TABLE_SIZE
+			enablePush: true
+			maxConcurrentStreams: 100
+			initialWindowSize: H2_DEFAULT_WINDOW_SIZE
+			maxFrameSize: H2_DEFAULT_MAX_FRAME_SIZE
+			maxHeaderListSize: 65536
+		}
+	}
+
+	/// Applies a list of received `H2Setting` entries with RFC 9113 §6.5.2 validation.
+
+	pub fun Apply(var self, entries: List[H2Setting]) -> Unit ! H2Error {
+		var i: I64 = 0
+		for i < entries.Len() {
+			let s = entries[i]
+			let v = s.value as I64
+			if s.id == H2_SETTING_HEADER_TABLE_SIZE {
+				self.headerTableSize = v
+			} else if s.id == H2_SETTING_ENABLE_PUSH {
+				if v != 0 && v != 1 {
+					return .Err(.ProtocolError("SETTINGS_ENABLE_PUSH must be 0 or 1"))
+				}
+				self.enablePush = v == 1
+			} else if s.id == H2_SETTING_MAX_CONCURRENT_STREAMS {
+				self.maxConcurrentStreams = v
+			} else if s.id == H2_SETTING_INITIAL_WINDOW_SIZE {
+				if v > H2_MAX_WINDOW_SIZE {
+					return .Err(.FlowControlError("SETTINGS_INITIAL_WINDOW_SIZE exceeds 2^31-1"))
+				}
+				self.initialWindowSize = v
+			} else if s.id == H2_SETTING_MAX_FRAME_SIZE {
+				if v < H2_DEFAULT_MAX_FRAME_SIZE || v > H2_MAX_ALLOWED_FRAME_SIZE {
+					return .Err(.ProtocolError("SETTINGS_MAX_FRAME_SIZE out of range [16384, 16777215]"))
+				}
+				self.maxFrameSize = v
+			} else if s.id == H2_SETTING_MAX_HEADER_LIST_SIZE {
+				self.maxHeaderListSize = v
+			}
+			// Unknown setting identifiers MUST be ignored per RFC 9113 §6.5.2.
+			i += 1
+		}
+		.Ok(.())
+	}
+}
+
+// ============================================================================
+// HTTP/2 Frames (RFC 9113 §4 & §6)
+// ============================================================================
+
+/// A decoded or outgoing RFC 9113 HTTP/2 frame.
+pub struct H2Frame {
+	pub frameType: H2FrameType
+	pub flags: U8
+	pub streamId: U32
+	pub payload: List[U8]
+}
+
+/// Parsed payload of a `GOAWAY` frame (RFC 9113 §6.8).
+pub struct H2GoAwayInfo {
+	pub lastStreamId: U32
+	pub errorCode: H2ErrorCode
+	pub debugData: String
+}
+
+/// Parsed payload of a `PRIORITY` frame or `HEADERS` priority section (RFC 9113 §6.3).
+pub struct H2PriorityInfo {
+	pub exclusive: Bool
+	pub streamDependency: U32
+	pub weight: U8
+}
+
+def H2Frame {
+	/// Creates a raw `H2Frame`.
+	pub fun New(frameType: H2FrameType, flags: U8, streamId: U32, payload: List[U8]) -> H2Frame {
+		H2Frame{
+			frameType: frameType
+			flags: flags
+			streamId: streamId & 0x7FFFFFFFu32
+			payload: payload
+		}
+	}
+
+	/// Creates a `DATA` frame.
+
+	pub fun Data(streamId: U32, data: List[U8], endStream: Bool) -> H2Frame {
+		let flags = if endStream { H2_FLAG_END_STREAM } else { H2_FLAG_NONE }
+		H2Frame.New(.Data, flags, streamId, data)
+	}
+
+	/// Creates a `HEADERS` frame.
+
+	pub fun Headers(streamId: U32, headerBlock: List[U8], endStream: Bool, endHeaders: Bool) -> H2Frame {
+		var flags = H2_FLAG_NONE
+		if endStream {
+			flags = flags | H2_FLAG_END_STREAM
+		}
+		if endHeaders {
+			flags = flags | H2_FLAG_END_HEADERS
+		}
+		H2Frame.New(.Headers, flags, streamId, headerBlock)
+	}
+
+	/// Creates a `CONTINUATION` frame.
+
+	pub fun Continuation(streamId: U32, headerBlock: List[U8], endHeaders: Bool) -> H2Frame {
+		let flags = if endHeaders { H2_FLAG_END_HEADERS } else { H2_FLAG_NONE }
+		H2Frame.New(.Continuation, flags, streamId, headerBlock)
+	}
+
+	/// Creates a `PRIORITY` frame.
+
+	pub fun Priority(streamId: U32, exclusive: Bool, dependency: U32, weight: U8) -> H2Frame {
+		let payload: List[U8] = []
+		var dep = dependency & 0x7FFFFFFFu32
+		if exclusive {
+			dep = dep | 0x80000000u32
+		}
+		AppendU32BE(payload, dep)
+		payload.Push(weight)
+		H2Frame.New(.Priority, H2_FLAG_NONE, streamId, payload)
+	}
+
+	/// Creates a `RST_STREAM` frame.
+
+	pub fun RstStream(streamId: U32, code: H2ErrorCode) -> H2Frame {
+		let payload: List[U8] = []
+		AppendU32BE(payload, code.ToU32())
+		H2Frame.New(.RstStream, H2_FLAG_NONE, streamId, payload)
+	}
+
+	/// Creates a `SETTINGS` frame with the given settings list.
+
+	pub fun Settings(settings: List[H2Setting]) -> H2Frame {
+		let payload: List[U8] = []
+		var i: I64 = 0
+		for i < settings.Len() {
+			AppendU16BE(payload, settings[i].id)
+			AppendU32BE(payload, settings[i].value)
+			i += 1
+		}
+		H2Frame.New(.Settings, H2_FLAG_NONE, 0u32, payload)
+	}
+
+	/// Creates an empty `SETTINGS` ACK frame.
+
+	pub fun SettingsAck() -> H2Frame {
+		H2Frame.New(.Settings, H2_FLAG_ACK, 0u32, [])
+	}
+
+	/// Creates a `PING` frame (payload must be 8 bytes; shorter inputs are zero-padded, longer truncated).
+
+	pub fun Ping(opaqueData: List[U8], ack: Bool) -> H2Frame {
+		let payload: List[U8] = []
+		var i: I64 = 0
+		for i < 8 {
+			if i < opaqueData.Len() {
+				payload.Push(opaqueData[i])
+			} else {
+				payload.Push(0u8)
+			}
+			i += 1
+		}
+		let flags = if ack { H2_FLAG_ACK } else { H2_FLAG_NONE }
+		H2Frame.New(.Ping, flags, 0u32, payload)
+	}
+
+	/// Creates a `GOAWAY` frame.
+
+	pub fun GoAway(lastStreamId: U32, code: H2ErrorCode, debugData: String) -> H2Frame {
+		let payload: List[U8] = []
+		AppendU32BE(payload, lastStreamId & 0x7FFFFFFFu32)
+		AppendU32BE(payload, code.ToU32())
+		var i: I64 = 0
+		for i < debugData.Len() {
+			payload.Push(debugData.ByteAt(i))
+			i += 1
+		}
+		H2Frame.New(.GoAway, H2_FLAG_NONE, 0u32, payload)
+	}
+
+	/// Creates a `WINDOW_UPDATE` frame for connection (`streamId == 0`) or a specific stream.
+
+	pub fun WindowUpdate(streamId: U32, increment: U32) -> H2Frame {
+		let payload: List[U8] = []
+		AppendU32BE(payload, increment & 0x7FFFFFFFu32)
+		H2Frame.New(.WindowUpdate, H2_FLAG_NONE, streamId, payload)
+	}
+
+	/// Returns `true` if `flag` is set on this frame.
+
+	pub fun HasFlag(self, flag: U8) -> Bool {
+		self.flags & flag != 0u8
+	}
+}
+
+/// Encodes an `H2Frame` into its RFC 9113 wire representation (9-byte header + payload).
+pub fun EncodeH2Frame(frame: H2Frame) -> List[U8] ! H2Error {
+	let n = frame.payload.Len()
+	if n > H2_MAX_ALLOWED_FRAME_SIZE {
+		return .Err(.FrameSizeError("payload exceeds 24-bit frame length limit"))
+	}
+	let out: List[U8] = []
+	AppendU24BE(out, n)
+	out.Push(frame.frameType.ToU8())
+	out.Push(frame.flags)
+	AppendU32BE(out, frame.streamId & 0x7FFFFFFFu32)
+	var i: I64 = 0
+	for i < n {
+		out.Push(frame.payload[i])
+		i += 1
+	}
+	.Ok(out)
+}
+
+/// Decodes one RFC 9113 HTTP/2 frame from the start of `data`, enforcing `maxFrameSize`.
+/// Returns `(frame, totalBytesConsumed)` or `.Err(.UnexpectedEof)` if more bytes are needed.
+pub fun DecodeH2Frame(data: List[U8], maxFrameSize: I64) -> struct(H2Frame, I64) ! H2Error {
+	if data.Len() < H2_FRAME_HEADER_LEN { return .Err(.UnexpectedEof) }
+	let payloadLen = ReadU24BE(data, 0)
+	let limit = if maxFrameSize > 0 { maxFrameSize } else { H2_DEFAULT_MAX_FRAME_SIZE }
+	if payloadLen > limit {
+		return .Err(.FrameSizeError("frame payload " + I64ToString(payloadLen) + " exceeds max " + I64ToString(limit)))
+	}
+	let totalLen = H2_FRAME_HEADER_LEN + payloadLen
+	if data.Len() < totalLen { return .Err(.UnexpectedEof) }
+	let frameType = H2FrameType.FromU8(data[3])
+	let flags = data[4]
+	let streamId = ReadU32BE(data, 5) & 0x7FFFFFFFu32
+	let payload = SliceListU8(data, H2_FRAME_HEADER_LEN, totalLen)
+	.Ok(.(H2Frame{
+		frameType: frameType
+		flags: flags
+		streamId: streamId
+		payload: payload
+	}, totalLen))
+}
+
+// ============================================================================
+// Frame Payload Parsers & Padding/Priority Stripping (RFC 9113 §6)
+// ============================================================================
+
+/// Extracts the unpadded application bytes from a `DATA` frame (RFC 9113 §6.1).
+pub fun ExtractDataPayload(frame: H2Frame) -> List[U8] ! H2Error {
+	if frame.streamId == 0u32 {
+		return .Err(.ProtocolError("DATA frame MUST NOT use stream 0"))
+	}
+	if !frame.HasFlag(H2_FLAG_PADDED) { return .Ok(frame.payload) }
+	if frame.payload.Len() == 0 {
+		return .Err(.ProtocolError("PADDED DATA frame missing pad length"))
+	}
+	let padLen = frame.payload[0] as I64
+	if 1 + padLen > frame.payload.Len() {
+		return .Err(.ProtocolError("DATA pad length exceeds payload length"))
+	}
+	.Ok(SliceListU8(frame.payload, 1, frame.payload.Len() - padLen))
+}
+
+/// Extracts the HPACK header block fragment from a `HEADERS` frame, stripping `PADDED` and `PRIORITY` fields (RFC 9113 §6.2).
+pub fun ExtractHeaderBlockFragment(frame: H2Frame) -> List[U8] ! H2Error {
+	if frame.streamId == 0u32 {
+		return .Err(.ProtocolError("HEADERS frame MUST NOT use stream 0"))
+	}
+	var start: I64 = 0
+	var padLen: I64 = 0
+	let total = frame.payload.Len()
+	if frame.HasFlag(H2_FLAG_PADDED) {
+		if total < 1 {
+			return .Err(.ProtocolError("PADDED HEADERS frame missing pad length"))
+		}
+		padLen = frame.payload[0] as I64
+		start += 1
+	}
+	if frame.HasFlag(H2_FLAG_PRIORITY) {
+		if start + 5 > total {
+			return .Err(.FrameSizeError("PRIORITY HEADERS frame missing 5-byte priority section"))
+		}
+		// RFC 9113 §5.3.1: stream cannot depend on itself.
+		let dep = ReadU32BE(frame.payload, start) & 0x7FFFFFFFu32
+		if dep == frame.streamId {
+			return .Err(.ProtocolError("HEADERS priority self-dependency"))
+		}
+		start += 5
+	}
+	if start + padLen > total {
+		return .Err(.ProtocolError("HEADERS pad length exceeds remaining payload"))
+	}
+	.Ok(SliceListU8(frame.payload, start, total - padLen))
+}
+
+/// Parses a `SETTINGS` frame payload, validating stream 0, ACK length 0, and 6-byte entry alignment (RFC 9113 §6.5).
+pub fun ParseSettingsPayload(frame: H2Frame) -> List[H2Setting] ! H2Error {
+	if frame.streamId != 0u32 {
+		return .Err(.ProtocolError("SETTINGS frame MUST use stream 0"))
+	}
+	if frame.HasFlag(H2_FLAG_ACK) {
+		if frame.payload.Len() != 0 {
+			return .Err(.FrameSizeError("SETTINGS ACK frame MUST have empty payload"))
+		}
+		return .Ok([])
+	}
+	if frame.payload.Len() % 6 != 0 {
+		return .Err(.FrameSizeError("SETTINGS payload length must be multiple of 6"))
+	}
+	let out: List[H2Setting] = []
+	var pos: I64 = 0
+	for pos < frame.payload.Len() {
+		let id = ReadU16BE(frame.payload, pos)
+		let val = ReadU32BE(frame.payload, pos + 2)
+		out.Push(H2Setting.New(id, val))
+		pos += 6
+	}
+	.Ok(out)
+}
+
+/// Parses a `WINDOW_UPDATE` frame payload, validating length == 4 and non-zero increment (RFC 9113 §6.9).
+pub fun ParseWindowUpdatePayload(frame: H2Frame) -> I64 ! H2Error {
+	if frame.payload.Len() != 4 {
+		return .Err(.FrameSizeError("WINDOW_UPDATE payload length must be 4"))
+	}
+	let inc = (ReadU32BE(frame.payload, 0) & 0x7FFFFFFFu32) as I64
+	if inc == 0 {
+		return .Err(.ProtocolError("WINDOW_UPDATE increment MUST NOT be 0"))
+	}
+	.Ok(inc)
+}
+
+/// Parses a `RST_STREAM` frame payload, validating stream != 0 and length == 4 (RFC 9113 §6.4).
+pub fun ParseRstStreamPayload(frame: H2Frame) -> H2ErrorCode ! H2Error {
+	if frame.streamId == 0u32 {
+		return .Err(.ProtocolError("RST_STREAM MUST NOT use stream 0"))
+	}
+	if frame.payload.Len() != 4 {
+		return .Err(.FrameSizeError("RST_STREAM payload length must be 4"))
+	}
+	.Ok(H2ErrorCode.FromU32(ReadU32BE(frame.payload, 0)))
+}
+
+/// Parses a `PING` frame payload, validating stream == 0 and length == 8 (RFC 9113 §6.7).
+pub fun ParsePingPayload(frame: H2Frame) -> List[U8] ! H2Error {
+	if frame.streamId != 0u32 {
+		return .Err(.ProtocolError("PING frame MUST use stream 0"))
+	}
+	if frame.payload.Len() != 8 {
+		return .Err(.FrameSizeError("PING payload length must be 8"))
+	}
+	.Ok(frame.payload)
+}
+
+/// Parses a `GOAWAY` frame payload, validating stream == 0 and length >= 8 (RFC 9113 §6.8).
+pub fun ParseGoAwayPayload(frame: H2Frame) -> H2GoAwayInfo ! H2Error {
+	if frame.streamId != 0u32 {
+		return .Err(.ProtocolError("GOAWAY frame MUST use stream 0"))
+	}
+	if frame.payload.Len() < 8 {
+		return .Err(.FrameSizeError("GOAWAY payload length must be at least 8"))
+	}
+	let lastStreamId = ReadU32BE(frame.payload, 0) & 0x7FFFFFFFu32
+	let errorCode = H2ErrorCode.FromU32(ReadU32BE(frame.payload, 4))
+	let dbgBytes = SliceListU8(frame.payload, 8, frame.payload.Len())
+	.Ok(H2GoAwayInfo{
+		lastStreamId: lastStreamId
+		errorCode: errorCode
+		debugData: BytesToString(dbgBytes)
+	})
+}
+
+/// Parses a `PRIORITY` frame payload, validating stream != 0, length == 5, and no self-dependency (RFC 9113 §6.3).
+pub fun ParsePriorityPayload(frame: H2Frame) -> H2PriorityInfo ! H2Error {
+	if frame.streamId == 0u32 {
+		return .Err(.ProtocolError("PRIORITY frame MUST NOT use stream 0"))
+	}
+	if frame.payload.Len() != 5 {
+		return .Err(.FrameSizeError("PRIORITY payload length must be 5"))
+	}
+	let rawDep = ReadU32BE(frame.payload, 0)
+	let exclusive = rawDep & 0x80000000u32 != 0u32
+	let dep = rawDep & 0x7FFFFFFFu32
+	if dep == frame.streamId {
+		return .Err(.ProtocolError("PRIORITY frame self-dependency"))
+	}
+	.Ok(H2PriorityInfo{
+		exclusive: exclusive
+		streamDependency: dep
+		weight: frame.payload[4]
+	})
+}
+
+// ============================================================================
+// Header Block Assembly across HEADERS + CONTINUATION (RFC 9113 §6.10)
+// ============================================================================
+
+/// Completed header block emitted by `H2HeaderAssembler`.
+pub struct H2AssembledHeaderBlock {
+	pub streamId: U32
+	pub block: List[U8]
+	pub endStream: Bool
+}
+
+/// Stateful reassembler for HTTP/2 header blocks split across `HEADERS` and `CONTINUATION` frames.
+pub struct H2HeaderAssembler {
+	inProgress: Bool
+	streamId: U32
+	endStream: Bool
+	buf: List[U8]
+}
+
+def H2HeaderAssembler {
+	/// Creates a new idle `H2HeaderAssembler`.
+	pub fun New() -> H2HeaderAssembler {
+		H2HeaderAssembler{
+			inProgress: false
+			streamId: 0u32
+			endStream: false
+			buf: []
+		}
+	}
+
+	/// Returns `true` when expecting a `CONTINUATION` frame to complete an in-flight header block.
+
+	pub fun IsInProgress(self) -> Bool {
+		self.inProgress
+	}
+
+	/// Feeds an incoming frame into the header block assembler.
+	/// Returns `.Some(assembled)` when a `HEADERS` or final `CONTINUATION` completes a header block,
+	/// `.None` if waiting for more `CONTINUATION` frames, or an `H2Error` on RFC 9113 §6.10 violation.
+
+	pub fun Feed(var self, frame: H2Frame) -> ?H2AssembledHeaderBlock ! H2Error {
+		match frame.frameType {
+			.Headers => {
+				if self.inProgress {
+					return .Err(.ProtocolError("received HEADERS while waiting for CONTINUATION on stream " + I64ToString(self.streamId as I64)))
+				}
+				let frag = try ExtractHeaderBlockFragment(frame)
+				let endStream = frame.HasFlag(H2_FLAG_END_STREAM)
+				if frame.HasFlag(H2_FLAG_END_HEADERS) {
+					return .Ok(.Some(H2AssembledHeaderBlock{ streamId: frame.streamId; block: frag; endStream: endStream }))
+				}
+				self.inProgress = true
+				self.streamId = frame.streamId
+				self.endStream = endStream
+				self.buf = []
+				for b in frag {
+					self.buf.Push(b)
+				}
+				.Ok(.None)
+			}
+			.Continuation => {
+				if !self.inProgress {
+					return .Err(.ProtocolError("unexpected CONTINUATION frame without preceding HEADERS"))
+				}
+				if frame.streamId != self.streamId {
+					return .Err(.ProtocolError("CONTINUATION stream ID mismatch"))
+				}
+				for b in frame.payload {
+					self.buf.Push(b)
+				}
+				if frame.HasFlag(H2_FLAG_END_HEADERS) {
+					let out = H2AssembledHeaderBlock{ streamId: self.streamId; block: self.buf; endStream: self.endStream }
+					self.inProgress = false
+					self.streamId = 0u32
+					self.endStream = false
+					self.buf = []
+					return .Ok(.Some(out))
+				}
+				.Ok(.None)
+			}
+			_ => {
+				if self.inProgress {
+					return .Err(.ProtocolError("interleaved " + frame.frameType.Name() + " frame during CONTINUATION sequence"))
+				}
+				.Ok(.None)
+			}
+		}
+	}
+}
+
+// ============================================================================
+// RFC 9113 §5.1 Stream States & §6.9 Flow Control
+// ============================================================================
+
+/// RFC 9113 §5.1 HTTP/2 stream lifecycle states.
+pub enum H2StreamState {
+	Idle
+	Open
+	HalfClosedLocal
+	HalfClosedRemote
+	Closed
+}
+
+def H2StreamState {
+	/// Transitions stream state upon sending `HEADERS` (with optional `END_STREAM`).
+	pub fun OnSendHeaders(self, endStream: Bool) -> H2StreamState ! H2Error {
+		match self {
+			.Idle => .Ok(if endStream { .HalfClosedLocal } else { .Open })
+			.Open => .Ok(if endStream { .HalfClosedLocal } else { .Open })
+			.HalfClosedRemote => .Ok(if endStream { .Closed } else { .HalfClosedRemote })
+			.HalfClosedLocal => .Err(.ProtocolError("cannot send HEADERS on half-closed(local) stream"))
+			.Closed => .Err(.ProtocolError("cannot send HEADERS on closed stream"))
+		}
+	}
+
+	/// Transitions stream state upon receiving `HEADERS` (with optional `END_STREAM`).
+
+	pub fun OnRecvHeaders(self, endStream: Bool) -> H2StreamState ! H2Error {
+		match self {
+			.Idle => .Ok(if endStream { .HalfClosedRemote } else { .Open })
+			.Open => .Ok(if endStream { .HalfClosedRemote } else { .Open })
+			.HalfClosedLocal => .Ok(if endStream { .Closed } else { .HalfClosedLocal })
+			.HalfClosedRemote => .Err(.ProtocolError("cannot receive HEADERS on half-closed(remote) stream"))
+			.Closed => .Err(.ProtocolError("cannot receive HEADERS on closed stream"))
+		}
+	}
+
+	/// Transitions stream state upon sending `DATA` (with optional `END_STREAM`).
+
+	pub fun OnSendData(self, endStream: Bool) -> H2StreamState ! H2Error {
+		match self {
+			.Open => .Ok(if endStream { .HalfClosedLocal } else { .Open })
+			.HalfClosedRemote => .Ok(if endStream { .Closed } else { .HalfClosedRemote })
+			_ => .Err(.ProtocolError("cannot send DATA in current stream state"))
+		}
+	}
+
+	/// Transitions stream state upon receiving `DATA` (with optional `END_STREAM`).
+
+	pub fun OnRecvData(self, endStream: Bool) -> H2StreamState ! H2Error {
+		match self {
+			.Open => .Ok(if endStream { .HalfClosedRemote } else { .Open })
+			.HalfClosedLocal => .Ok(if endStream { .Closed } else { .HalfClosedLocal })
+			_ => .Err(.ProtocolError("cannot receive DATA in current stream state"))
+		}
+	}
+}
+
+/// RFC 9113 §6.9 connection-level and per-stream HTTP/2 flow-control tracker.
+pub struct H2FlowControl {
+	pub connSendWindow: I64
+	pub connRecvWindow: I64
+	pub peerInitialWindowSize: I64
+	pub localInitialWindowSize: I64
+	streamSendWindows: Map[U32, I64]
+	streamRecvWindows: Map[U32, I64]
+}
+
+def H2FlowControl {
+	/// Creates a new `H2FlowControl` initialized to RFC 9113 65,535-byte default windows.
+	pub fun New() -> H2FlowControl {
+		H2FlowControl{
+			connSendWindow: H2_DEFAULT_WINDOW_SIZE
+			connRecvWindow: H2_DEFAULT_WINDOW_SIZE
+			peerInitialWindowSize: H2_DEFAULT_WINDOW_SIZE
+			localInitialWindowSize: H2_DEFAULT_WINDOW_SIZE
+			streamSendWindows: [:]
+			streamRecvWindows: [:]
+		}
+	}
+
+	/// Registers a stream with initial send/receive windows if not already tracked.
+
+	pub fun EnsureStream(var self, streamId: U32) {
+		if !self.streamSendWindows.Has(streamId) {
+			self.streamSendWindows.Set(streamId, self.peerInitialWindowSize)
+		}
+		if !self.streamRecvWindows.Has(streamId) {
+			self.streamRecvWindows.Set(streamId, self.localInitialWindowSize)
+		}
+	}
+
+	/// Removes flow-control tracking for a closed stream.
+
+	pub fun RemoveStream(var self, streamId: U32) {
+		_ = self.streamSendWindows.Delete(streamId)
+		_ = self.streamRecvWindows.Delete(streamId)
+	}
+
+	/// Returns the remaining send window for `streamId`.
+
+	pub fun StreamSendWindow(self, streamId: U32) -> I64 {
+		self.streamSendWindows.GetOr(streamId, self.peerInitialWindowSize)
+	}
+
+	/// Returns the remaining receive window for `streamId`.
+
+	pub fun StreamRecvWindow(self, streamId: U32) -> I64 {
+		self.streamRecvWindows.GetOr(streamId, self.localInitialWindowSize)
+	}
+
+	/// Returns the maximum payload size currently sendable on `streamId` (`min(connSendWindow, streamSendWindow)`).
+
+	pub fun AvailableSendWindow(self, streamId: U32) -> I64 {
+		let sw = self.StreamSendWindow(streamId)
+		let avail = if self.connSendWindow < sw { self.connSendWindow } else { sw }
+		if avail > 0 {
+			avail
+		} else {
+			0
+		}
+	}
+
+	/// Adjusts all tracked stream send windows when the peer updates `SETTINGS_INITIAL_WINDOW_SIZE` (RFC 9113 §6.9.2).
+
+	pub fun OnPeerInitialWindowSize(var self, newInitial: I64) -> Unit ! H2Error {
+		if newInitial < 0 || newInitial > H2_MAX_WINDOW_SIZE {
+			return .Err(.FlowControlError("invalid peer SETTINGS_INITIAL_WINDOW_SIZE"))
+		}
+		let delta = newInitial - self.peerInitialWindowSize
+		self.peerInitialWindowSize = newInitial
+		let keys = self.streamSendWindows.Keys()
+		var i: I64 = 0
+		for i < keys.Len() {
+			let sid = keys[i]
+			let cur = self.streamSendWindows.GetOr(sid, 0)
+			let updated = cur + delta
+			if updated > H2_MAX_WINDOW_SIZE {
+				return .Err(.FlowControlError("stream send window overflow after SETTINGS update"))
+			}
+			self.streamSendWindows.Set(sid, updated)
+			i += 1
+		}
+		.Ok(.())
+	}
+
+	/// Applies an incoming `WINDOW_UPDATE` increment for connection (`streamId == 0`) or a stream.
+
+	pub fun ApplySendWindowUpdate(var self, streamId: U32, increment: I64) -> Unit ! H2Error {
+		if increment <= 0 {
+			return .Err(.ProtocolError("WINDOW_UPDATE increment must be > 0"))
+		}
+		if streamId == 0u32 {
+			if self.connSendWindow > H2_MAX_WINDOW_SIZE - increment {
+				return .Err(.FlowControlError("connection send window exceeds 2^31-1"))
+			}
+			self.connSendWindow += increment
+			return .Ok(.())
+		}
+		self.EnsureStream(streamId)
+		let cur = self.streamSendWindows.GetOr(streamId, self.peerInitialWindowSize)
+		if cur > H2_MAX_WINDOW_SIZE - increment {
+			return .Err(.FlowControlError("stream send window exceeds 2^31-1"))
+		}
+		self.streamSendWindows.Set(streamId, cur + increment)
+		.Ok(.())
+	}
+
+	/// Consumes `bytes` from both connection and stream send windows when transmitting `DATA`.
+
+	pub fun ConsumeSendWindow(var self, streamId: U32, bytes: I64) -> Unit ! H2Error {
+		if bytes <= 0 { return .Ok(.()) }
+		self.EnsureStream(streamId)
+		let sw = self.streamSendWindows.GetOr(streamId, self.peerInitialWindowSize)
+		if bytes > self.connSendWindow || bytes > sw {
+			return .Err(.FlowControlError("send window exhausted"))
+		}
+		self.connSendWindow -= bytes
+		self.streamSendWindows.Set(streamId, sw - bytes)
+		.Ok(.())
+	}
+
+	/// Consumes `bytes` from both connection and stream receive windows when receiving `DATA`.
+	/// Returns `(connWindowUpdateIncrement, streamWindowUpdateIncrement)` whenever auto-replenishment is triggered.
+
+	pub fun ConsumeRecvWindow(var self, streamId: U32, bytes: I64) -> struct(I64, I64) ! H2Error {
+		if bytes <= 0 { return .Ok(.(0, 0)) }
+		self.EnsureStream(streamId)
+		if bytes > self.connRecvWindow {
+			return .Err(.FlowControlError("connection receive window exceeded"))
+		}
+		let sw = self.streamRecvWindows.GetOr(streamId, self.localInitialWindowSize)
+		if bytes > sw {
+			return .Err(.FlowControlError("stream receive window exceeded"))
+		}
+		self.connRecvWindow -= bytes
+		let nextSw = sw - bytes
+		self.streamRecvWindows.Set(streamId, nextSw)
+
+		var connInc: I64 = 0
+		var streamInc: I64 = 0
+		let connThreshold = self.localInitialWindowSize / 2
+		if self.connRecvWindow <= connThreshold {
+			connInc = self.localInitialWindowSize - self.connRecvWindow
+			self.connRecvWindow += connInc
+		}
+		let streamThreshold = self.localInitialWindowSize / 2
+		if nextSw <= streamThreshold {
+			streamInc = self.localInitialWindowSize - nextSw
+			self.streamRecvWindows.Set(streamId, nextSw + streamInc)
+		}
+		.Ok(.(connInc, streamInc))
+	}
+}
+
+// ============================================================================
+// High-Level HTTP/2 Request / Response Types
+// ============================================================================
+
+/// A complete HTTP/2 request assembled from `HEADERS`, `DATA`, and optional trailing `HEADERS`.
+pub struct H2Request {
+	pub streamId: U32
+	pub method: String
+	pub scheme: String
+	pub authority: String
+	pub path: String
+	pub headers: List[HpackHeader]
+	pub body: List[U8]
+	pub trailers: List[HpackHeader]
+}
+
+def H2Request {
+	/// Builds an `H2Request` from decoded initial headers, body bytes, and trailers.
+	pub fun FromParts(streamId: U32, rawHeaders: List[HpackHeader], body: List[U8], trailers: List[HpackHeader]) -> H2Request {
+		var method = ""
+		var scheme = ""
+		var authority = ""
+		var path = ""
+		let regular: List[HpackHeader] = []
+		var i: I64 = 0
+		for i < rawHeaders.Len() {
+			let h = rawHeaders[i]
+			if h.name == ":method" {
+				method = h.value
+			} else if h.name == ":scheme" {
+				scheme = h.value
+			} else if h.name == ":authority" {
+				authority = h.value
+			} else if h.name == ":path" {
+				path = h.value
+			} else {
+				regular.Push(h)
+			}
+			i += 1
+		}
+		H2Request{
+			streamId: streamId
+			method: method
+			scheme: scheme
+			authority: authority
+			path: path
+			headers: regular
+			body: body
+			trailers: trailers
+		}
+	}
+
+	/// Looks up the first regular request header matching `name` (exact lowercase per HTTP/2).
+
+	pub fun GetHeader(self, name: String) -> ?String {
+		var i: I64 = 0
+		for i < self.headers.Len() {
+			if self.headers[i].name == name { return .Some(self.headers[i].value) }
+			i += 1
+		}
+		.None
+	}
+}
+
+/// A complete HTTP/2 response assembled from `HEADERS`, `DATA`, and optional trailing `HEADERS`.
+pub struct H2Response {
+	pub streamId: U32
+	pub status: I64
+	pub headers: List[HpackHeader]
+	pub body: List[U8]
+	pub trailers: List[HpackHeader]
+}
+
+fun ParseAsciiInt(s: String) -> ?I64 {
+	if s.Len() == 0 { return .None }
+	var acc: I64 = 0
+	var i: I64 = 0
+	for i < s.Len() {
+		let b = s.ByteAt(i)
+		if b < b'0' || b > b'9' { return .None }
+		acc = acc * 10 + (b - b'0') as I64
+		i += 1
+	}
+	.Some(acc)
+}
+
+def H2Response {
+	/// Creates an `H2Response` with status code, headers, body, and trailers.
+	pub fun New(status: I64, headers: List[HpackHeader], body: List[U8], trailers: List[HpackHeader]) -> H2Response {
+		H2Response{
+			streamId: 0u32
+			status: status
+			headers: headers
+			body: body
+			trailers: trailers
+		}
+	}
+
+	/// Builds an `H2Response` from decoded initial headers, body bytes, and trailers.
+
+	pub fun FromParts(streamId: U32, rawHeaders: List[HpackHeader], body: List[U8], trailers: List[HpackHeader]) -> H2Response {
+		var status: I64 = 0
+		let regular: List[HpackHeader] = []
+		var i: I64 = 0
+		for i < rawHeaders.Len() {
+			let h = rawHeaders[i]
+			if h.name == ":status" {
+				if let .Some(code) = ParseAsciiInt(h.value) {
+					status = code
+				}
+			} else {
+				regular.Push(h)
+			}
+			i += 1
+		}
+		H2Response{
+			streamId: streamId
+			status: status
+			headers: regular
+			body: body
+			trailers: trailers
+		}
+	}
+
+	/// Looks up the first response header matching `name`.
+
+	pub fun GetHeader(self, name: String) -> ?String {
+		var i: I64 = 0
+		for i < self.headers.Len() {
+			if self.headers[i].name == name { return .Some(self.headers[i].value) }
+			i += 1
+		}
+		.None
+	}
+
+	/// Looks up the first trailer matching `name`, falling back to response headers (for Trailers-Only responses).
+
+	pub fun GetTrailer(self, name: String) -> ?String {
+		var i: I64 = 0
+		for i < self.trailers.Len() {
+			if self.trailers[i].name == name { return .Some(self.trailers[i].value) }
+			i += 1
+		}
+		self.GetHeader(name)
+	}
+}
