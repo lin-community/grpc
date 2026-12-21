@@ -1,5 +1,7 @@
 //! Pure-Lin RFC 7541 HPACK header compression and decompression (including full canonical Huffman codec).
 
+import core.atomic
+
 /// Default maximum HPACK dynamic table size in octets (RFC 7541 / RFC 9113 `SETTINGS_HEADER_TABLE_SIZE`).
 pub const HPACK_DEFAULT_MAX_TABLE_SIZE: I64 = 4096
 
@@ -535,23 +537,30 @@ def HuffmanCodec {
 }
 
 // Thread-safe lazy singleton for Huffman codec tables/trie, initialized once on first use.
-let HPACK_HUFFMAN_CACHE: Mutex[?HuffmanCodec] = Mutex[?HuffmanCodec].New(Option[HuffmanCodec].None)
+// WORKAROUND(lin): see LIN_ISSUES.md #ISSUE-029 — a module-level `Mutex[?LocalStruct]` global in a
+// dependency package gets an undersized valBuf. Keep the lock and cache as separate
+// literal-initialized globals instead.
+unsafe var hpackHuffmanLock: atomic.Bool = atomic.Bool.New(false)
+unsafe var hpackHuffmanCache: ?HuffmanCodec = .None
 
 /// Returns the shared Huffman codec singleton, initializing its tables on first use.
 fun GetHuffmanCodec() -> HuffmanCodec {
-	if let .Some(c) = HPACK_HUFFMAN_CACHE.Get() {
-		return c
-	}
-	let built = HuffmanCodec.New()
-	HPACK_HUFFMAN_CACHE.With((slot) => {
-		if let .None = *slot {
-			*slot = Option[HuffmanCodec].Some(built)
+	unsafe {
+		if hpackHuffmanLock.CompareExchange(false, true) {
+			let cur = hpackHuffmanCache
+			if let .Some(c) = cur {
+				hpackHuffmanLock.Store(false)
+				return c
+			}
+			let built = HuffmanCodec.New()
+			hpackHuffmanCache = .Some(built)
+			hpackHuffmanLock.Store(false)
+			return built
 		}
-	})
-	match HPACK_HUFFMAN_CACHE.Get() {
-		.Some(c) => c
-		.None => built
 	}
+	// Lock contended: build an independent codec for this caller rather than spinning on a
+	// cooperative lock held by another coroutine.
+	HuffmanCodec.New()
 }
 
 /// Encodes raw bytes using the RFC 7541 Appendix B canonical Huffman table.
