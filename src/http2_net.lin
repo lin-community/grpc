@@ -24,17 +24,10 @@ fun SendAllRaw(stream: net.TcpStream, data: List[U8]) -> Unit ! H2Error {
 	for pos < total {
 		let end = if pos + H2_SEND_CHUNK_BYTES < total { pos + H2_SEND_CHUNK_BYTES } else { total }
 		let chunk = BytesRangeToString(data, pos, end)
-		var off: I64 = 0
-		for off < chunk.Len() {
-			let piece = if off == 0 { chunk } else { chunk.Slice(off, chunk.Len()) }
-			match stream.Send(piece) {
-				.Ok(sent) => {
-					if sent <= 0 { return .Err(.IoError("tcp send wrote 0 bytes")) }
-					off += sent
-				}
-				.Err(e) => {
-					return .Err(.IoError(e))
-				}
+		match stream.SendAll(chunk) {
+			.Ok(_) => {}
+			.Err(e) => {
+				return .Err(.IoError(e))
 			}
 		}
 		pos = end
@@ -79,6 +72,7 @@ def H2Conn {
 
 	/// Performs a client-side HTTP/2 prior-knowledge (`h2c`) handshake over `stream`.
 	pub fun ClientHandshake(stream: net.TcpStream) -> H2Conn ! H2Error {
+		_ = stream.SetNoDelay(true)
 		var local = H2Settings.Default()
 		local.enablePush = false
 		var conn = H2Conn{
@@ -110,6 +104,7 @@ def H2Conn {
 	/// Performs a server-side HTTP/2 prior-knowledge (`h2c`) handshake over `stream`.
 
 	pub fun ServerHandshake(stream: net.TcpStream) -> H2Conn ! H2Error {
+		_ = stream.SetNoDelay(true)
 		let local = H2Settings.Default()
 		var conn = H2Conn{
 			stream: stream
@@ -325,13 +320,9 @@ def H2Conn {
 	/// Sends a complete HTTP/2 response (`HEADERS`, optional `DATA`, optional trailing `HEADERS`) on `streamId`.
 
 	pub fun SendResponse(var self, streamId: U32, resp: H2Response) -> Unit ! H2Error {
-		let initHeaders: List[HpackHeader] = []
+		let initHeaders: List[HpackHeader] = List[HpackHeader].WithCapacity(1 + resp.headers.Len())
 		initHeaders.Push(HpackHeader.New(":status", I64ToString(resp.status)))
-		var i: I64 = 0
-		for i < resp.headers.Len() {
-			initHeaders.Push(resp.headers[i])
-			i += 1
-		}
+		initHeaders.AppendAll(resp.headers)
 		let hasBody = resp.body.Len() > 0
 		let hasTrailers = resp.trailers.Len() > 0
 		if !hasBody && !hasTrailers {
@@ -492,12 +483,9 @@ def H2Conn {
 				self.pendingEvents.Clear()
 				self.pendingEventHead = 0
 			} else if self.pendingEventHead >= 64 && self.pendingEventHead * 2 >= self.pendingEvents.Len() {
-				let remaining: List[H2StreamEvent] = []
-				var k = self.pendingEventHead
-				for k < self.pendingEvents.Len() {
-					remaining.Push(self.pendingEvents[k])
-					k += 1
-				}
+				let total = self.pendingEvents.Len()
+				let remaining: List[H2StreamEvent] = List[H2StreamEvent].WithCapacity(total - self.pendingEventHead)
+				remaining.AppendSlice(self.pendingEvents[self.pendingEventHead..total])
 				self.pendingEvents = remaining
 				self.pendingEventHead = 0
 			}
@@ -610,12 +598,12 @@ def H2Client {
 
 	pub fun OpenStream(var self, method: String, path: String, extraHeaders: List[HpackHeader], endStream: Bool) -> U32 ! H2Error {
 		let sid = try self.TryNextStreamId()
-		let allHeaders: List[HpackHeader] = [HpackHeader.New(":method", method), HpackHeader.New(":scheme", "http"), HpackHeader.New(":path", path), HpackHeader.New(":authority", self.authority)]
-		var i: I64 = 0
-		for i < extraHeaders.Len() {
-			allHeaders.Push(extraHeaders[i])
-			i += 1
-		}
+		let allHeaders: List[HpackHeader] = List[HpackHeader].WithCapacity(4 + extraHeaders.Len())
+		allHeaders.Push(HpackHeader.New(":method", method))
+		allHeaders.Push(HpackHeader.New(":scheme", "http"))
+		allHeaders.Push(HpackHeader.New(":path", path))
+		allHeaders.Push(HpackHeader.New(":authority", self.authority))
+		allHeaders.AppendAll(extraHeaders)
 		_ = try self.conn.SendHeaders(sid, allHeaders, endStream)
 		.Ok(sid)
 	}
@@ -656,9 +644,7 @@ def H2Client {
 							p.hasInitialHeaders = true
 							p.headers = hdrs
 						} else {
-							for h in hdrs {
-								p.trailers.Push(h)
-							}
+							p.trailers.AppendAll(hdrs)
 						}
 						if endStream && !p.done {
 							p.done = true
@@ -670,9 +656,7 @@ def H2Client {
 				.Data(sid, chunk, endStream) => {
 					if wanted.Has(sid) {
 						var p = partials.GetOr(sid, PartialH2Response.New())
-						for b in chunk {
-							p.body.Push(b)
-						}
+						p.body.AppendAll(chunk)
 						if endStream && !p.done {
 							p.done = true
 							remaining -= 1
@@ -791,9 +775,7 @@ def H2Server {
 								p.hasInitialHeaders = true
 								p.headers = hdrs
 							} else {
-								for h in hdrs {
-									p.trailers.Push(h)
-								}
+								p.trailers.AppendAll(hdrs)
 							}
 							if endStream {
 								_ = inFlight.Delete(sid)
@@ -806,9 +788,7 @@ def H2Server {
 						}
 						.Data(sid, chunk, endStream) => {
 							var p = inFlight.GetOr(sid, PartialH2Request.New())
-							for b in chunk {
-								p.body.Push(b)
-							}
+							p.body.AppendAll(chunk)
 							if endStream {
 								_ = inFlight.Delete(sid)
 								let req = H2Request.FromParts(sid, p.headers, p.body, p.trailers)

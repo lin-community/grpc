@@ -139,7 +139,7 @@ def GrpcClient {
 	/// returning each response (including non-OK gRPC error responses) in the same order as `reqs`.
 
 	pub fun UnaryBatch(var self, reqs: List[GrpcRequest]) -> List[GrpcResponse] ! GrpcError {
-		let sids: List[U32] = []
+		let sids: List[U32] = List[U32].WithCapacity(reqs.Len())
 		var i: I64 = 0
 		for i < reqs.Len() {
 			let r = reqs[i]
@@ -161,7 +161,7 @@ def GrpcClient {
 				return .Err(MapH2ErrorToGrpc(e))
 			}
 		}
-		let out: List[GrpcResponse] = []
+		let out: List[GrpcResponse] = List[GrpcResponse].WithCapacity(sids.Len())
 		var j: I64 = 0
 		for j < sids.Len() {
 			let sid = sids[j]
@@ -198,7 +198,7 @@ struct GrpcRoute {
 // ============================================================================
 
 fun CloneGrpcRoutes(routes: List[GrpcRoute]) -> List[GrpcRoute] {
-	let out: List[GrpcRoute] = []
+	let out: List[GrpcRoute] = List[GrpcRoute].WithCapacity(routes.Len())
 	var i: I64 = 0
 	for i < routes.Len() {
 		out.Push(routes[i])

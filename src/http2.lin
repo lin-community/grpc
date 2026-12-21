@@ -290,17 +290,19 @@ fun ReadU32BE(data: List[U8], pos: I64) -> U32 {
 
 /// Appends `src[start..end]` into `dst`.
 pub fun AppendBytesRange(dst: List[U8], src: List[U8], start: I64, end: I64) {
-	var i = if start < 0 { 0 } else { start }
+	let from = if start < 0 { 0 } else { start }
 	let limit = if end > src.Len() { src.Len() } else { end }
-	for i < limit {
-		dst.Push(src[i])
-		i += 1
-	}
+	if from >= limit { return }
+	dst.Reserve(limit - from)
+	dst.AppendSlice(src[from..limit])
 }
 
 fun SliceListU8(src: List[U8], start: I64, end: I64) -> List[U8] {
-	let out: List[U8] = []
-	AppendBytesRange(out, src, start, end)
+	let from = if start < 0 { 0 } else { start }
+	let limit = if end > src.Len() { src.Len() } else { end }
+	if from >= limit { return [] }
+	let out: List[U8] = List[U8].WithCapacity(limit - from)
+	out.AppendSlice(src[from..limit])
 	out
 }
 
@@ -447,7 +449,7 @@ def H2Frame {
 	/// Creates a `PRIORITY` frame.
 
 	pub fun Priority(streamId: U32, exclusive: Bool, dependency: U32, weight: U8) -> H2Frame {
-		let payload: List[U8] = []
+		let payload: List[U8] = List[U8].WithCapacity(5)
 		var dep = dependency & 0x7FFFFFFFu32
 		if exclusive {
 			dep = dep | 0x80000000u32
@@ -460,7 +462,7 @@ def H2Frame {
 	/// Creates a `RST_STREAM` frame.
 
 	pub fun RstStream(streamId: U32, code: H2ErrorCode) -> H2Frame {
-		let payload: List[U8] = []
+		let payload: List[U8] = List[U8].WithCapacity(4)
 		AppendU32BE(payload, code.ToU32())
 		H2Frame.New(.RstStream, H2_FLAG_NONE, streamId, payload)
 	}
@@ -468,7 +470,7 @@ def H2Frame {
 	/// Creates a `SETTINGS` frame with the given settings list.
 
 	pub fun Settings(settings: List[H2Setting]) -> H2Frame {
-		let payload: List[U8] = []
+		let payload: List[U8] = List[U8].WithCapacity(settings.Len() * 6)
 		var i: I64 = 0
 		for i < settings.Len() {
 			AppendU16BE(payload, settings[i].id)
@@ -487,7 +489,7 @@ def H2Frame {
 	/// Creates a `PING` frame (payload must be 8 bytes; shorter inputs are zero-padded, longer truncated).
 
 	pub fun Ping(opaqueData: List[U8], ack: Bool) -> H2Frame {
-		let payload: List[U8] = []
+		let payload: List[U8] = List[U8].WithCapacity(8)
 		var i: I64 = 0
 		for i < 8 {
 			if i < opaqueData.Len() {
@@ -504,13 +506,11 @@ def H2Frame {
 	/// Creates a `GOAWAY` frame.
 
 	pub fun GoAway(lastStreamId: U32, code: H2ErrorCode, debugData: String) -> H2Frame {
-		let payload: List[U8] = []
+		let payload: List[U8] = List[U8].WithCapacity(8 + debugData.Len())
 		AppendU32BE(payload, lastStreamId & 0x7FFFFFFFu32)
 		AppendU32BE(payload, code.ToU32())
-		var i: I64 = 0
-		for i < debugData.Len() {
-			payload.Push(debugData.ByteAt(i))
-			i += 1
+		if debugData.Len() > 0 {
+			payload.AppendSlice(debugData.Bytes())
 		}
 		H2Frame.New(.GoAway, H2_FLAG_NONE, 0u32, payload)
 	}
@@ -518,7 +518,7 @@ def H2Frame {
 	/// Creates a `WINDOW_UPDATE` frame for connection (`streamId == 0`) or a specific stream.
 
 	pub fun WindowUpdate(streamId: U32, increment: U32) -> H2Frame {
-		let payload: List[U8] = []
+		let payload: List[U8] = List[U8].WithCapacity(4)
 		AppendU32BE(payload, increment & 0x7FFFFFFFu32)
 		H2Frame.New(.WindowUpdate, H2_FLAG_NONE, streamId, payload)
 	}
@@ -536,7 +536,7 @@ pub fun EncodeH2Frame(frame: H2Frame) -> List[U8] ! H2Error {
 	if n > H2_MAX_ALLOWED_FRAME_SIZE {
 		return .Err(.FrameSizeError("payload exceeds 24-bit frame length limit"))
 	}
-	let out: List[U8] = []
+	let out: List[U8] = List[U8].WithCapacity(H2_FRAME_HEADER_LEN + n)
 	AppendU24BE(out, n)
 	out.Push(frame.frameType.ToU8())
 	out.Push(frame.flags)
@@ -642,7 +642,7 @@ pub fun ParseSettingsPayload(frame: H2Frame) -> List[H2Setting] ! H2Error {
 	if frame.payload.Len() % 6 != 0 {
 		return .Err(.FrameSizeError("SETTINGS payload length must be multiple of 6"))
 	}
-	let out: List[H2Setting] = []
+	let out: List[H2Setting] = List[H2Setting].WithCapacity(frame.payload.Len() / 6)
 	var pos: I64 = 0
 	for pos < frame.payload.Len() {
 		let id = ReadU16BE(frame.payload, pos)
@@ -730,6 +730,12 @@ pub fun ParsePriorityPayload(frame: H2Frame) -> H2PriorityInfo ! H2Error {
 // Header Block Assembly across HEADERS + CONTINUATION (RFC 9113 §6.10)
 // ============================================================================
 
+/// Conservative cap on `CONTINUATION` frames per header block (anti-DoS).
+pub const H2_MAX_CONTINUATION_FRAMES: I64 = 32
+
+/// Conservative cap on reassembled header block bytes across `HEADERS` + `CONTINUATION` (anti-DoS).
+pub const H2_MAX_HEADER_BLOCK_BYTES: I64 = 262144
+
 /// Completed header block emitted by `H2HeaderAssembler`.
 pub struct H2AssembledHeaderBlock {
 	pub streamId: U32
@@ -743,6 +749,7 @@ pub struct H2HeaderAssembler {
 	streamId: U32
 	endStream: Bool
 	buf: List[U8]
+	continuationCount: I64
 }
 
 def H2HeaderAssembler {
@@ -753,6 +760,7 @@ def H2HeaderAssembler {
 			streamId: 0u32
 			endStream: false
 			buf: []
+			continuationCount: 0
 		}
 	}
 
@@ -764,7 +772,8 @@ def H2HeaderAssembler {
 
 	/// Feeds an incoming frame into the header block assembler.
 	/// Returns `.Some(assembled)` when a `HEADERS` or final `CONTINUATION` completes a header block,
-	/// `.None` if waiting for more `CONTINUATION` frames, or an `H2Error` on RFC 9113 §6.10 violation.
+	/// `.None` if waiting for more `CONTINUATION` frames, or an `H2Error` on RFC 9113 §6.10 violation
+	/// or when the continuation-frame count / header-block byte caps are exceeded.
 
 	pub fun Feed(var self, frame: H2Frame) -> ?H2AssembledHeaderBlock ! H2Error {
 		match frame.frameType {
@@ -773,6 +782,9 @@ def H2HeaderAssembler {
 					return .Err(.ProtocolError("received HEADERS while waiting for CONTINUATION on stream " + I64ToString(self.streamId as I64)))
 				}
 				let frag = try ExtractHeaderBlockFragment(frame)
+				if frag.Len() > H2_MAX_HEADER_BLOCK_BYTES {
+					return .Err(.ProtocolError("header block exceeds " + I64ToString(H2_MAX_HEADER_BLOCK_BYTES) + " byte limit"))
+				}
 				let endStream = frame.HasFlag(H2_FLAG_END_STREAM)
 				if frame.HasFlag(H2_FLAG_END_HEADERS) {
 					return .Ok(.Some(H2AssembledHeaderBlock{ streamId: frame.streamId; block: frag; endStream: endStream }))
@@ -780,10 +792,8 @@ def H2HeaderAssembler {
 				self.inProgress = true
 				self.streamId = frame.streamId
 				self.endStream = endStream
-				self.buf = []
-				for b in frag {
-					self.buf.Push(b)
-				}
+				self.continuationCount = 0
+				self.buf = frag
 				.Ok(.None)
 			}
 			.Continuation => {
@@ -793,15 +803,21 @@ def H2HeaderAssembler {
 				if frame.streamId != self.streamId {
 					return .Err(.ProtocolError("CONTINUATION stream ID mismatch"))
 				}
-				for b in frame.payload {
-					self.buf.Push(b)
+				if self.continuationCount >= H2_MAX_CONTINUATION_FRAMES {
+					return .Err(.ProtocolError("too many CONTINUATION frames for header block (limit " + I64ToString(H2_MAX_CONTINUATION_FRAMES) + ")"))
 				}
+				if frame.payload.Len() > H2_MAX_HEADER_BLOCK_BYTES - self.buf.Len() {
+					return .Err(.ProtocolError("header block exceeds " + I64ToString(H2_MAX_HEADER_BLOCK_BYTES) + " byte limit"))
+				}
+				self.continuationCount += 1
+				self.buf.AppendAll(frame.payload)
 				if frame.HasFlag(H2_FLAG_END_HEADERS) {
 					let out = H2AssembledHeaderBlock{ streamId: self.streamId; block: self.buf; endStream: self.endStream }
 					self.inProgress = false
 					self.streamId = 0u32
 					self.endStream = false
 					self.buf = []
+					self.continuationCount = 0
 					return .Ok(.Some(out))
 				}
 				.Ok(.None)

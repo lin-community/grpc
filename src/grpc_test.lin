@@ -1328,6 +1328,268 @@ fun TestHttp2DecodeFrameAtCursorStickyFrames(t: ^testing.Test) {
 	t.Equal(count, 40)
 }
 
+@Test
+fun TestHpackDynamicTableHeadOffsetCompaction(t: ^testing.Test) {
+	var enc = HpackEncoder.WithMaxTableSize(256)
+	enc.SetUseHuffman(false)
+	var dec = HpackDecoder.WithMaxTableSize(256)
+	var round: I64 = 0
+	for round < 160 {
+		let val = I64ToString(round)
+		let hdrs: List[HpackHeader] = [HpackHeader.New("x-round", val), HpackHeader.New("x-key-" + I64ToString(round % 7), "value-" + val), HpackHeader.New("x-shared", "same-value")]
+		let block = enc.Encode(hdrs)
+		match dec.Decode(block) {
+			.Ok(got) => {
+				t.Equal(got.Len(), 3)
+				AssertHeader(t, got[0], "x-round", val)
+				AssertHeader(t, got[1], "x-key-" + I64ToString(round % 7), "value-" + val)
+				AssertHeader(t, got[2], "x-shared", "same-value")
+			}
+			.Err(e) => {
+				t.Fail("round " + I64ToString(round) + " decode failed: " + e.Message())
+				return
+			}
+		}
+		t.Assert(enc.DynamicTableSize() <= 256)
+		t.Assert(dec.DynamicTableSize() <= 256)
+		t.Equal(enc.DynamicTableLen(), dec.DynamicTableLen())
+		t.Equal(enc.DynamicTableSize(), dec.DynamicTableSize())
+		round += 1
+	}
+	t.Assert(enc.DynamicTableLen() > 0)
+	let newest = enc.DynamicTableEntries()
+	t.Equal(newest.Len(), enc.DynamicTableLen())
+	let decNewest = dec.DynamicTableEntries()
+	t.Equal(decNewest.Len(), dec.DynamicTableLen())
+	var e: I64 = 0
+	for e < newest.Len() {
+		t.Equal(newest[e].name, decNewest[e].name)
+		t.Equal(newest[e].value, decNewest[e].value)
+		e += 1
+	}
+
+	// Shrinking the dynamic table evicts from the head offset and stays synchronized.
+	enc.SetMaxTableSize(64)
+	let block64 = enc.Encode([HpackHeader.New("x-small", "v")])
+	match dec.Decode(block64) {
+		.Ok(got) => {
+			t.Equal(got.Len(), 1)
+			AssertHeader(t, got[0], "x-small", "v")
+		}
+		.Err(e) => {
+			t.Fail("post-shrink decode failed: " + e.Message())
+			return
+		}
+	}
+	t.Assert(enc.DynamicTableSize() <= 64)
+	t.Assert(dec.DynamicTableSize() <= 64)
+	t.Equal(enc.DynamicTableLen(), dec.DynamicTableLen())
+	t.Equal(enc.DynamicTableSize(), dec.DynamicTableSize())
+}
+
+@Test
+fun TestHttp2ContinuationFrameLimitAndHeaderBlockBound(t: ^testing.Test) {
+	let frag: List[U8] = [0x82u8]
+	var okAsm = H2HeaderAssembler.New()
+	match okAsm.Feed(H2Frame.Headers(1u32, frag, true, false)) {
+		.Ok(.None) => {}
+		_ => {
+			t.Fail("expected initial HEADERS to start assembly")
+			return
+		}
+	}
+	var i: I64 = 0
+	var assembled = false
+	for i < H2_MAX_CONTINUATION_FRAMES {
+		let isLast = i + 1 >= H2_MAX_CONTINUATION_FRAMES
+		match okAsm.Feed(H2Frame.Continuation(1u32, [0x82u8], isLast)) {
+			.Ok(.Some(done)) => {
+				t.Assert(isLast)
+				assembled = true
+				t.Equal(done.streamId, 1u32)
+				t.Assert(!okAsm.IsInProgress())
+				t.Equal(done.block.Len(), 1 + H2_MAX_CONTINUATION_FRAMES)
+			}
+			.Ok(.None) => t.Assert(!isLast)
+			.Err(e) => {
+				t.Fail("valid max-length CONTINUATION rejected: " + e.Message())
+				return
+			}
+		}
+		i += 1
+	}
+	t.Assert(assembled)
+	t.Assert(!okAsm.IsInProgress())
+
+	var asmb = H2HeaderAssembler.New()
+	match asmb.Feed(H2Frame.Headers(3u32, frag, false, false)) {
+		.Ok(.None) => {}
+		_ => {
+			t.Fail("expected initial HEADERS to start assembly")
+			return
+		}
+	}
+	var j: I64 = 0
+	for j < H2_MAX_CONTINUATION_FRAMES {
+		match asmb.Feed(H2Frame.Continuation(3u32, [0x82u8], false)) {
+			.Ok(.None) => {}
+			_ => {
+				t.Fail("unexpected reject before limit at " + I64ToString(j))
+				return
+			}
+		}
+		j += 1
+	}
+	t.Equal(asmb.buf.Len(), 1 + H2_MAX_CONTINUATION_FRAMES)
+	match asmb.Feed(H2Frame.Continuation(3u32, [0x82u8], false)) {
+		.Err(.ProtocolError(msg)) => t.Assert(msg.Contains("CONTINUATION"))
+		_ => t.Fail("expected ProtocolError on excessive CONTINUATION")
+	}
+	t.Equal(asmb.buf.Len(), 1 + H2_MAX_CONTINUATION_FRAMES)
+
+	// A single oversized header block is rejected before storing any bytes.
+	let huge: List[U8] = List[U8].WithCapacity(H2_MAX_HEADER_BLOCK_BYTES + 1)
+	var k: I64 = 0
+	for k < H2_MAX_HEADER_BLOCK_BYTES + 1 {
+		huge.Push(0x82u8)
+		k += 1
+	}
+	var bigAsm = H2HeaderAssembler.New()
+	match bigAsm.Feed(H2Frame.Headers(5u32, huge, false, false)) {
+		.Err(.ProtocolError(msg)) => t.Assert(msg.Contains("header block"))
+		_ => t.Fail("expected ProtocolError on oversized header block")
+	}
+	t.Assert(!bigAsm.IsInProgress())
+
+	// A CONTINUATION that would push the block over the byte cap is rejected before append.
+	var smallAsm = H2HeaderAssembler.New()
+	match smallAsm.Feed(H2Frame.Headers(7u32, frag, true, false)) {
+		.Ok(.None) => {}
+		_ => {
+			t.Fail("expected initial HEADERS to start assembly")
+			return
+		}
+	}
+	let allowBefore = H2_MAX_HEADER_BLOCK_BYTES - smallAsm.buf.Len()
+	let chunk: List[U8] = List[U8].WithCapacity(allowBefore + 1)
+	var m: I64 = 0
+	for m < allowBefore + 1 {
+		chunk.Push(0x82u8)
+		m += 1
+	}
+	match smallAsm.Feed(H2Frame.Continuation(7u32, chunk, true)) {
+		.Err(.ProtocolError(msg)) => t.Assert(msg.Contains("header block"))
+		_ => t.Fail("expected ProtocolError on oversized CONTINUATION")
+	}
+	t.Assert(smallAsm.IsInProgress())
+	t.Equal(smallAsm.buf.Len(), frag.Len())
+}
+
+@When(BuildTarget.HAS_NET)
+@Test
+fun TestHttp2LoopbackRejectsExcessiveContinuationFrames(t: ^testing.Test) {
+	var srv = match H2Server.Bind("127.0.0.1", 0) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail(e.Message())
+			return
+		}
+	}
+	defer {
+		srv.Close()
+	}
+	let port = srv.Port()
+	let serverTask = spawn {
+		match srv.ServeOne((_: H2Request) => H2Response.New(200, [], [], [])) {
+			.Err(.ProtocolError(msg)) => msg.Contains("CONTINUATION")
+			_ => false
+		}
+	}
+	var client = match H2Client.Connect("127.0.0.1", port) {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail(e.Message())
+			return
+		}
+	}
+	client.SetReadTimeoutMs(2000)
+	client.SetWriteTimeoutMs(2000)
+	let frag: List[U8] = [0x82u8]
+	match client.conn.SendFrame(H2Frame.Headers(1u32, frag, true, false)) {
+		.Ok(_) => {}
+		.Err(e) => {
+			t.Fail("sending initial HEADERS failed: " + e.Message())
+			client.conn.Close()
+			_ = serverTask.Join()
+			return
+		}
+	}
+	var i: I64 = 0
+	for i < H2_MAX_CONTINUATION_FRAMES + 1 {
+		match client.conn.SendFrame(H2Frame.Continuation(1u32, frag, false)) {
+			.Ok(_) => {}
+			.Err(_) => {}
+		}
+		i += 1
+	}
+	let rejected = serverTask.Join()
+	t.Assert(rejected)
+	client.conn.Close()
+}
+
+@When(BuildTarget.HAS_NET)
+@Test
+fun TestHttp2PendingEventQueueCompaction(t: ^testing.Test) {
+	var srv = match H2Server.Bind("127.0.0.1", 0) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail(e.Message())
+			return
+		}
+	}
+	defer {
+		srv.Close()
+	}
+	let port = srv.Port()
+	let serverTask = spawn {
+		_ = srv.ServeOne((_: H2Request) => H2Response.New(200, [], [], []))
+	}
+	var client = match H2Client.Connect("127.0.0.1", port) {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail(e.Message())
+			return
+		}
+	}
+	client.SetReadTimeoutMs(2000)
+	client.SetWriteTimeoutMs(2000)
+	var i: I64 = 0
+	for i < 200 {
+		client.conn.pendingEvents.Push(.Data(1u32, [i as U8], true))
+		i += 1
+	}
+	i = 0
+	for i < 200 {
+		match client.conn.ReadEvent() {
+			.Ok(.Data(sid, payload, endStream)) => {
+				t.Equal(sid, 1u32)
+				t.Assert(endStream)
+				t.Equal(payload.Len(), 1)
+				t.Equal(payload[0] as I64, i as I64)
+			}
+			_ => {
+				t.Fail("unexpected queued event at " + I64ToString(i))
+				client.conn.Close()
+				serverTask.Join()
+				return
+			}
+		}
+		i += 1
+	}
+	client.conn.Close()
+	serverTask.Join()
+}
+
 @Bench
 fun BenchGrpcHpackHuffmanRoundtrip4KB(b: ^testing.Bench) {
 	let sb = StringBuilder.New()

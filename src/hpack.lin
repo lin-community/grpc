@@ -77,43 +77,29 @@ def HpackError: ToString {
 
 /// Converts a `String` into a `List[U8]` of raw bytes.
 pub fun StringToBytes(s: String) -> List[U8] {
-	let out: List[U8] = []
-	var i: I64 = 0
-	for i < s.Len() {
-		out.Push(s.ByteAt(i))
-		i += 1
+	let out: List[U8] = List[U8].WithCapacity(s.Len())
+	if s.Len() > 0 {
+		out.AppendSlice(s.Bytes())
 	}
 	out
 }
 
 /// Appends raw bytes of `s` into `buf`.
 pub fun AppendStringBytes(buf: List[U8], s: String) {
-	var i: I64 = 0
-	for i < s.Len() {
-		buf.Push(s.ByteAt(i))
-		i += 1
+	if s.Len() > 0 {
+		buf.AppendSlice(s.Bytes())
 	}
 }
 
 /// Converts a `List[U8]` of raw bytes into a `String`.
 pub fun BytesToString(data: List[U8]) -> String {
-	let sb = StringBuilder.New()
-	var i: I64 = 0
-	for i < data.Len() {
-		sb.AppendByte(data[i])
-		i += 1
-	}
-	sb.Build()
+	if data.Len() == 0 { return "" }
+	String.FromBytes(data[0..data.Len()])
 }
 
 fun BytesRangeToString(data: List[U8], start: I64, end: I64) -> String {
-	let sb = StringBuilder.New()
-	var i = start
-	for i < end {
-		sb.AppendByte(data[i])
-		i += 1
-	}
-	sb.Build()
+	if end <= start { return "" }
+	String.FromBytes(data[start..end])
 }
 
 // ============================================================================
@@ -448,7 +434,7 @@ def HuffmanCodec {
 	}
 
 	fun EncodeBytes(self, data: List[U8]) -> List[U8] {
-		let out: List[U8] = []
+		let out: List[U8] = List[U8].WithCapacity(self.EncodedLen(data))
 		var acc: U64 = 0u64
 		var accBits: I64 = 0
 		var i: I64 = 0
@@ -473,7 +459,8 @@ def HuffmanCodec {
 	}
 
 	fun DecodeRange(self, data: List[U8], start: I64, end: I64) -> List[U8] ! HpackError {
-		let out: List[U8] = []
+		let cap = if end > start { (end - start) * 2 } else { 0 }
+		let out: List[U8] = List[U8].WithCapacity(cap)
 		var pos = start
 		var bitBuf: U64 = 0u64
 		var bitCount: I64 = 0
@@ -570,8 +557,9 @@ pub fun HuffmanEncode(data: List[U8]) -> List[U8] {
 
 /// Encodes a string using the RFC 7541 Appendix B canonical Huffman table.
 pub fun HuffmanEncodeString(s: String) -> List[U8] {
-	let out: List[U8] = []
-	GetHuffmanCodec().EncodeStringBytesInto(out, s)
+	let codec = GetHuffmanCodec()
+	let out: List[U8] = List[U8].WithCapacity(codec.EncodedStringLen(s))
+	codec.EncodeStringBytesInto(out, s)
 	out
 }
 
@@ -591,8 +579,11 @@ pub fun HuffmanDecodeToString(data: List[U8]) -> String ! HpackError {
 // ============================================================================
 
 struct DynamicTable {
-	// Oldest entry at index 0, newest entry at index `entries.Len() - 1`.
+	// Oldest live entry at `head`; newest entry at `entries.Len() - 1`.
+	// Evictions advance `head`, and dead prefixes are compacted at a doubling threshold
+	// so repeated FIFO deletions stay amortized O(1) instead of shifting the whole list.
 	entries: List[HpackHeader]
+	head: I64
 	size: I64
 	maxSize: I64
 }
@@ -601,13 +592,14 @@ def DynamicTable {
 	fun New(maxSize: I64) -> DynamicTable {
 		DynamicTable{
 			entries: []
+			head: 0
 			size: 0
 			maxSize: if maxSize >= 0 { maxSize } else { 0 }
 		}
 	}
 
 	fun Len(self) -> I64 {
-		self.entries.Len()
+		self.entries.Len() - self.head
 	}
 
 	fun Size(self) -> I64 {
@@ -621,17 +613,17 @@ def DynamicTable {
 	/// Retrieves a 1-based dynamic table entry (`1` is newest).
 
 	fun Get(self, dynIndex: I64) -> ?HpackHeader {
-		let n = self.entries.Len()
+		let n = self.entries.Len() - self.head
 		if dynIndex < 1 || dynIndex > n { return .None }
-		.Some(self.entries[n - dynIndex])
+		.Some(self.entries[self.entries.Len() - dynIndex])
 	}
 
 	/// Returns a copy of entries ordered newest-first (RFC 7541 index order `[1], [2], ...`).
 
 	fun EntriesNewestFirst(self) -> List[HpackHeader] {
-		let out: List[HpackHeader] = []
+		let out: List[HpackHeader] = List[HpackHeader].WithCapacity(self.Len())
 		var i = self.entries.Len() - 1
-		for i >= 0 {
+		for i >= self.head {
 			out.Push(self.entries[i])
 			i -= 1
 		}
@@ -639,19 +631,21 @@ def DynamicTable {
 	}
 
 	fun EvictToFit(var self, targetMax: I64) {
-		var dropCount: I64 = 0
-		for dropCount < self.entries.Len() && self.size > targetMax {
-			self.size -= self.entries[dropCount].EntrySize()
-			dropCount += 1
+		let total = self.entries.Len()
+		for self.head < total && self.size > targetMax {
+			self.size -= self.entries[self.head].EntrySize()
+			self.head += 1
 		}
-		if dropCount > 0 {
-			let kept: List[HpackHeader] = []
-			var i = dropCount
-			for i < self.entries.Len() {
-				kept.Push(self.entries[i])
-				i += 1
-			}
+		if self.head >= total {
+			self.entries.Clear()
+			self.head = 0
+			return
+		}
+		if self.head >= 64 && self.head * 2 >= total {
+			let kept: List[HpackHeader] = List[HpackHeader].WithCapacity(total - self.head)
+			kept.AppendSlice(self.entries[self.head..total])
 			self.entries = kept
+			self.head = 0
 		}
 	}
 
@@ -666,7 +660,8 @@ def DynamicTable {
 	fun Insert(var self, header: HpackHeader) {
 		let entrySize = header.EntrySize()
 		if entrySize > self.maxSize {
-			self.entries = []
+			self.entries.Clear()
+			self.head = 0
 			self.size = 0
 			return
 		}
@@ -679,11 +674,11 @@ def DynamicTable {
 	/// `hpackIndex` includes the static table offset (`61 + dynIndex`), or `0` if not found.
 
 	fun Search(self, name: String, value: String) -> struct(I64, Bool) {
-		let n = self.entries.Len()
+		let n = self.entries.Len() - self.head
 		var nameIdx: I64 = 0
 		var dynIdx: I64 = 1
 		for dynIdx <= n {
-			let h = self.entries[n - dynIdx]
+			let h = self.entries[self.entries.Len() - dynIdx]
 			if h.name == name {
 				if h.value == value { return .(HPACK_STATIC_TABLE_LEN + dynIdx, true) }
 				if nameIdx == 0 {
@@ -850,7 +845,13 @@ def HpackEncoder {
 	/// Encodes a list of headers into an HPACK header block with explicit Huffman and indexing controls.
 
 	pub fun EncodeWithOptions(var self, headers: List[HpackHeader], huffman: Bool, incremental: Bool) -> List[U8] {
-		let buf: List[U8] = []
+		var estimated: I64 = 16
+		var k: I64 = 0
+		for k < headers.Len() {
+			estimated += headers[k].name.Len() + headers[k].value.Len() + 4
+			k += 1
+		}
+		let buf: List[U8] = List[U8].WithCapacity(estimated)
 		self.FlushPendingSizeUpdates(buf)
 		let mode: HpackIndexing = if incremental { .Incremental } else { .WithoutIndexing }
 		var i: I64 = 0
@@ -952,7 +953,7 @@ def HpackDecoder {
 	/// Decodes a complete HPACK header block into its ordered list of `HpackHeader`s.
 
 	pub fun Decode(var self, block: List[U8]) -> List[HpackHeader] ! HpackError {
-		let out: List[HpackHeader] = []
+		let out: List[HpackHeader] = List[HpackHeader].WithCapacity(8)
 		var pos: I64 = 0
 		var allowTableSizeUpdate = true
 		for pos < block.Len() {
