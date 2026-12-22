@@ -5,6 +5,7 @@
 @file:When(BuildTarget.HAS_NET)
 
 import std.net
+import std.time
 
 pub enum H2StreamEvent {
 	Headers(U32, List[HpackHeader], Bool)
@@ -17,27 +18,37 @@ const H2_SEND_CHUNK_BYTES: I64 = 65536
 
 /// Stream-level event emitted by `H2Conn.ReadEvent`.
 
+fun ResolveSocketAddr(host: String, port: I64) -> net.SocketAddr ! H2Error {
+	if port < 0 || port > 65535 {
+		return .Err(.IoError("invalid port: " + I64ToString(port)))
+	}
+	if let .Some(addr) = net.SocketAddr.FromHostPort(host, port as U16) {
+		return .Ok(addr)
+	}
+	let ips = match net.Resolve(host) {
+		.Ok(list) => list
+		.Err(e) => return .Err(.IoError(e.ToString()))
+	}
+	if ips.Len() == 0 { return .Err(.IoError("failed to resolve host: " + host)) }
+	.Ok(net.SocketAddr.New(ips[0], port as U16))
+}
+
 fun SendAllRaw(stream: net.TcpStream, data: List[U8]) -> Unit ! H2Error {
 	if data.Len() == 0 { return .Ok(.()) }
 	let total = data.Len()
+	var s = stream
 	var pos: I64 = 0
 	for pos < total {
 		let end = if pos + H2_SEND_CHUNK_BYTES < total { pos + H2_SEND_CHUNK_BYTES } else { total }
-		let chunk = BytesRangeToString(data, pos, end)
-		var off: I64 = 0
-		for off < chunk.Len() {
-			let piece = if off == 0 { chunk } else { chunk.Slice(off, chunk.Len()) }
-			match stream.Send(piece) {
-				.Ok(sent) => {
-					if sent <= 0 { return .Err(.IoError("tcp send wrote 0 bytes")) }
-					off += sent
-				}
-				.Err(e) => {
-					return .Err(.IoError(e))
-				}
+		match s.Write(data[pos..end]) {
+			.Ok(sent) => {
+				if sent <= 0 { return .Err(.IoError("tcp send wrote 0 bytes")) }
+				pos += sent
+			}
+			.Err(e) => {
+				return .Err(.IoError(e.ToString()))
 			}
 		}
-		pos = end
 	}
 	.Ok(.())
 }
@@ -154,13 +165,13 @@ def H2Conn {
 	/// Sets the underlying TCP read timeout in milliseconds (`0` disables timeout).
 
 	pub fun SetReadTimeoutMs(var self, ms: I64) {
-		self.stream.SetReadTimeoutMs(ms)
+		self.stream.SetReadTimeout(time.Duration.FromMillis(ms))
 	}
 
 	/// Sets the underlying TCP write timeout in milliseconds (`0` disables timeout).
 
 	pub fun SetWriteTimeoutMs(var self, ms: I64) {
-		self.stream.SetWriteTimeoutMs(ms)
+		self.stream.SetWriteTimeout(time.Duration.FromMillis(ms))
 	}
 
 	/// Closes the underlying TCP connection (idempotent).
@@ -197,13 +208,12 @@ def H2Conn {
 
 	fun EnsureReadBytes(var self, minBytes: I64) -> Unit ! H2Error {
 		for self.readBuf.Len() - self.readPos < minBytes {
-			match self.stream.Recv(16384) {
-				.Ok(chunk) => {
-					if chunk.Len() == 0 { return .Err(.UnexpectedEof) }
-					AppendStringBytes(self.readBuf, chunk)
+			match self.stream.Read(self.readBuf, 16384) {
+				.Ok(got) => {
+					if got == 0 { return .Err(.UnexpectedEof) }
 				}
 				.Err(e) => {
-					return .Err(.IoError(e))
+					return .Err(.IoError(e.ToString()))
 				}
 			}
 		}
@@ -564,10 +574,11 @@ def H2Client {
 
 	/// Connects to `host:port` over TCP and completes the HTTP/2 prior-knowledge (`h2c`) handshake.
 	pub fun Connect(host: String, port: I64) -> H2Client ! H2Error {
-		let tcp = match net.TcpStream.Connect(host, port) {
+		let addr = try ResolveSocketAddr(host, port)
+		let tcp = match net.TcpStream.Connect(addr) {
 			.Ok(s) => s
 			.Err(e) => {
-				return .Err(.IoError(e))
+				return .Err(.IoError(e.ToString()))
 			}
 		}
 		let conn = try H2Conn.ClientHandshake(tcp)
@@ -753,16 +764,17 @@ def H2Server {
 
 	/// Binds and listens on `host:port` (pass `0` for an ephemeral port).
 	pub fun Bind(host: String, port: I64) -> H2Server ! H2Error {
-		match net.TcpListener.Listen(host, port) {
+		let addr = try ResolveSocketAddr(host, port)
+		match net.TcpListener.Listen(addr) {
 			.Ok(l) => .Ok(H2Server{ listener: l; closed: false })
-			.Err(e) => .Err(.IoError(e))
+			.Err(e) => .Err(.IoError(e.ToString()))
 		}
 	}
 
 	/// Returns the actual bound TCP port.
 
 	pub fun Port(self) -> I64 {
-		self.listener.Port()
+		self.listener.Port() as I64
 	}
 
 	/// Accepts one TCP connection and completes the server-side HTTP/2 handshake.
@@ -771,7 +783,7 @@ def H2Server {
 		let tcp = match self.listener.Accept() {
 			.Ok(s) => s
 			.Err(e) => {
-				return .Err(.IoError(e))
+				return .Err(.IoError(e.ToString()))
 			}
 		}
 		H2Conn.ServerHandshake(tcp)

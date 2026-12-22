@@ -14,13 +14,13 @@ fun HexBytes(hex: String) -> List[U8] {
 		i += 1
 	}
 	match encoding.HexDecode(sb.Build()) {
-		.Ok(raw) => StringToBytes(raw)
+		.Ok(raw) => raw
 		.Err(_) => []
 	}
 }
 
 fun BytesToHex(data: List[U8]) -> String {
-	encoding.HexEncode(BytesToString(data))
+	encoding.HexEncode(data.AsSlice())
 }
 
 fun AssertBytesEq(t: ^testing.Test, got: List[U8], expected: List[U8], label: String) {
