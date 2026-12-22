@@ -28,7 +28,7 @@ Pure-Lin **RFC 9113 HTTP/2**, **RFC 7541 HPACK** (with full 256-symbol canonical
 
 ```toml
 [dependencies]
-"lin-community/grpc" = "0.1.4"
+"lin-community/grpc" = "0.1.5"
 lin = ">=0.20.0"
 ```
 
