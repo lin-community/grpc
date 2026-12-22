@@ -14,13 +14,13 @@ fun HexBytes(hex: String) -> List[U8] {
 		i += 1
 	}
 	match encoding.HexDecode(sb.Build()) {
-		.Ok(raw) => StringToBytes(raw)
+		.Ok(raw) => raw
 		.Err(_) => []
 	}
 }
 
 fun BytesToHex(data: List[U8]) -> String {
-	encoding.HexEncode(BytesToString(data))
+	encoding.HexEncode(data.AsSlice())
 }
 
 fun AssertBytesEq(t: ^testing.Test, got: List[U8], expected: List[U8], label: String) {
@@ -1639,6 +1639,48 @@ fun BenchGrpcHttp2FrameEncodeDecode64KB(b: ^testing.Bench) {
 				}
 			}
 			.Err(_) => {}
+		}
+	})
+}
+
+@Bench
+fun BenchGrpcHpackEncodeDecodeHeaders(b: ^testing.Bench) {
+	let headers: List[HpackHeader] = [HpackHeader.New(":method", "POST"), HpackHeader.New(":scheme", "https"), HpackHeader.New(":path", "/demo.Greeter/SayHello"), HpackHeader.New(":authority", "localhost:443"), HpackHeader.New("content-type", "application/grpc+proto"), HpackHeader.New("te", "trailers"), HpackHeader.New("x-request-id", "req-0123456789abcdef"), HpackHeader.New("x-trace-id", "trace-0123456789abcdef0123456789abcdef")]
+	var probeEnc = HpackEncoder.New()
+	let block = probeEnc.Encode(headers)
+	b.SetBytes(block.Len())
+	let enc = box HpackEncoder.New()
+	let dec = box HpackDecoder.New()
+	b.Iter(() => {
+		let encoded = (*enc).Encode(headers)
+		match (*dec).Decode(encoded) {
+			.Ok(got) => b.Keep(got.Len())
+			.Err(_) => b.Keep(0)
+		}
+	})
+}
+
+@Bench
+fun BenchGrpcMessageEncodeDecode1KB(b: ^testing.Bench) {
+	let payload: List[U8] = List[U8].WithCapacity(1024)
+	var i: I64 = 0
+	for i < 1024 {
+		payload.Push((i * 31 & 255) as U8)
+		i += 1
+	}
+	let framed = EncodeGrpcMessage(payload)
+	b.SetBytes(framed.Len())
+	b.Iter(() => {
+		let wire = EncodeGrpcMessage(payload)
+		match DecodeGrpcMessages(wire, GRPC_DEFAULT_MAX_MESSAGE_SIZE) {
+			.Ok(msgs) => {
+				if msgs.Len() == 1 {
+					b.Keep(msgs[0].Len())
+				} else {
+					b.Keep(0)
+				}
+			}
+			.Err(_) => b.Keep(0)
 		}
 	})
 }

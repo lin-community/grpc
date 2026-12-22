@@ -1,10 +1,69 @@
-//! Live pure-Lin gRPC client and server over HTTP/2 (`h2c` prior-knowledge) using `std.net`.
+//! Live pure-Lin gRPC client and server over HTTP/2 (`h2c` prior-knowledge or TLS 1.3 with
+//! ALPN `"h2"`) using `std.net` and the unified `Transport`.
 //!
 //! Available on all targets with `BuildTarget.HAS_NET`.
 
 @file:When(BuildTarget.HAS_NET)
 
+import tls
+
 pub type GrpcHandler = (GrpcRequest) -> GrpcResponse
+
+/// Defaulted gRPC client options (plaintext `h2c` unless `tlsEnabled` is set).
+pub struct GrpcClientOptions {
+	pub host: String = "127.0.0.1"
+	pub port: I64 = 0
+	pub maxMessageSize: I64 = GRPC_DEFAULT_MAX_MESSAGE_SIZE
+	pub defaultTimeoutNs: I64 = 0
+	pub tlsEnabled: Bool = false
+	pub rootCaPem: String = ""
+	pub serverName: String = ""
+	pub readTimeoutMs: I64 = 0
+	pub writeTimeoutMs: I64 = 0
+	pub connectTimeoutMs: I64 = 10000
+}
+
+def GrpcClientOptions {
+	/// Returns conservative plaintext defaults.
+	pub fun Default() -> GrpcClientOptions {
+		GrpcClientOptions{
+			host: "127.0.0.1"
+			port: 0
+			maxMessageSize: GRPC_DEFAULT_MAX_MESSAGE_SIZE
+			defaultTimeoutNs: 0
+			tlsEnabled: false
+			rootCaPem: ""
+			serverName: ""
+			readTimeoutMs: 0
+			writeTimeoutMs: 0
+			connectTimeoutMs: 10000
+		}
+	}
+}
+
+/// Defaulted gRPC server options (plaintext `h2c` unless `tlsEnabled` + PEM are set).
+pub struct GrpcServerOptions {
+	pub tlsEnabled: Bool = false
+	pub certPem: String = ""
+	pub keyPem: String = ""
+	pub maxMessageSize: I64 = GRPC_DEFAULT_MAX_MESSAGE_SIZE
+	pub readTimeoutMs: I64 = 0
+	pub writeTimeoutMs: I64 = 0
+}
+
+def GrpcServerOptions {
+	/// Returns conservative plaintext defaults.
+	pub fun Default() -> GrpcServerOptions {
+		GrpcServerOptions{
+			tlsEnabled: false
+			certPem: ""
+			keyPem: ""
+			maxMessageSize: GRPC_DEFAULT_MAX_MESSAGE_SIZE
+			readTimeoutMs: 0
+			writeTimeoutMs: 0
+		}
+	}
+}
 
 /// Type alias for a gRPC RPC handler function.
 
@@ -36,20 +95,41 @@ def GrpcClient {
 	// GrpcClient
 	// ============================================================================
 
-	/// Pure-Lin gRPC client over HTTP/2 prior-knowledge (`h2c`), operating on raw message bytes (`List[U8]`).
+	/// Pure-Lin gRPC client over HTTP/2 (`h2c` or verified TLS 1.3 with ALPN `"h2"`),
+	/// operating on raw message bytes (`List[U8]`).
 
 	/// Connects to a gRPC server at `host:port` over HTTP/2 (`h2c`).
 	pub fun Connect(host: String, port: I64) -> GrpcClient ! GrpcError {
-		let client = match H2Client.Connect(host, port) {
+		var opts = GrpcClientOptions.Default()
+		opts.host = host
+		opts.port = port
+		GrpcClient.ConnectWithOptions(opts)
+	}
+
+	/// Connects to a gRPC server using full options: plaintext `h2c` by default, or verified
+	/// TLS 1.3 with mandatory ALPN `"h2"` when `opts.tlsEnabled` is true. TLS failures reject
+	/// the connection and never downgrade to plaintext.
+	pub fun ConnectWithOptions(opts: GrpcClientOptions) -> GrpcClient ! GrpcError {
+		var h2Opts = H2ClientOptions.Default()
+		h2Opts.host = opts.host
+		h2Opts.port = opts.port
+		h2Opts.tlsEnabled = opts.tlsEnabled
+		h2Opts.rootCaPem = opts.rootCaPem
+		h2Opts.serverName = opts.serverName
+		h2Opts.readTimeoutMs = opts.readTimeoutMs
+		h2Opts.writeTimeoutMs = opts.writeTimeoutMs
+		h2Opts.connectTimeoutMs = opts.connectTimeoutMs
+		let client = match H2Client.ConnectWithOptions(h2Opts) {
 			.Ok(c) => c
 			.Err(e) => {
 				return .Err(MapH2ErrorToGrpc(e))
 			}
 		}
+		let maxMsg = if opts.maxMessageSize > 0 { opts.maxMessageSize } else { GRPC_DEFAULT_MAX_MESSAGE_SIZE }
 		.Ok(GrpcClient{
 			h2: client
-			maxMessageSize: GRPC_DEFAULT_MAX_MESSAGE_SIZE
-			defaultTimeoutNs: 0
+			maxMessageSize: maxMsg
+			defaultTimeoutNs: if opts.defaultTimeoutNs > 0 { opts.defaultTimeoutNs } else { 0 }
 		})
 	}
 
@@ -230,20 +310,55 @@ pub struct GrpcServer {
 	h2: H2Server
 	routes: List[GrpcRoute]
 	pub maxMessageSize: I64
+	pub tlsEnabled: Bool
 }
 
 def GrpcServer {
-	/// Pure-Lin gRPC server over HTTP/2 prior-knowledge (`h2c`).
+	/// Pure-Lin gRPC server over HTTP/2 (`h2c` or verified TLS 1.3 with ALPN `"h2"`).
 
 	/// Binds and listens for incoming gRPC over HTTP/2 (`h2c`) connections on `host:port` (`0` for ephemeral port).
 	pub fun Bind(host: String, port: I64) -> GrpcServer ! GrpcError {
-		let srv = match H2Server.Bind(host, port) {
+		GrpcServer.BindWithOptions(host, port, GrpcServerOptions.Default())
+	}
+
+	/// Binds and listens for incoming gRPC connections using full options: plaintext `h2c`
+	/// by default, or TLS 1.3 with mandatory ALPN `"h2"` when `opts.tlsEnabled` is true.
+	pub fun BindWithOptions(host: String, port: I64, opts: GrpcServerOptions) -> GrpcServer ! GrpcError {
+		var h2Opts = H2ServerOptions.Default()
+		h2Opts.tlsEnabled = opts.tlsEnabled
+		h2Opts.certPem = opts.certPem
+		h2Opts.keyPem = opts.keyPem
+		h2Opts.readTimeoutMs = opts.readTimeoutMs
+		h2Opts.writeTimeoutMs = opts.writeTimeoutMs
+		let srv = match H2Server.BindWithOptions(host, port, h2Opts) {
 			.Ok(s) => s
 			.Err(e) => {
 				return .Err(MapH2ErrorToGrpc(e))
 			}
 		}
-		.Ok(GrpcServer{ h2: srv; routes: []; maxMessageSize: GRPC_DEFAULT_MAX_MESSAGE_SIZE })
+		let maxMsg = if opts.maxMessageSize > 0 { opts.maxMessageSize } else { GRPC_DEFAULT_MAX_MESSAGE_SIZE }
+		.Ok(GrpcServer{
+			h2: srv
+			routes: []
+			maxMessageSize: maxMsg
+			tlsEnabled: opts.tlsEnabled
+		})
+	}
+
+	/// Binds and listens for gRPC over TLS 1.3 using a pre-built `tls.TlsServerConfig` and mandatory ALPN `"h2"`.
+	pub fun BindTls(host: String, port: I64, tlsConfig: tls.TlsServerConfig) -> GrpcServer ! GrpcError {
+		let srv = match H2Server.BindTls(host, port, tlsConfig) {
+			.Ok(s) => s
+			.Err(e) => {
+				return .Err(MapH2ErrorToGrpc(e))
+			}
+		}
+		.Ok(GrpcServer{
+			h2: srv
+			routes: []
+			maxMessageSize: GRPC_DEFAULT_MAX_MESSAGE_SIZE
+			tlsEnabled: true
+		})
 	}
 
 	/// Returns the actual bound TCP port.

@@ -1,10 +1,13 @@
-//! Live RFC 9113 HTTP/2 (`h2c` prior-knowledge) connection engine, client, and server over `std.net`.
+//! Live RFC 9113 HTTP/2 connection engine, client, and server over `std.net` (`h2c` prior
+//! knowledge) or TLS 1.3 (`h2` via ALPN) using the unified `Transport`.
 //!
 //! Available on all targets with `BuildTarget.HAS_NET`.
 
 @file:When(BuildTarget.HAS_NET)
 
 import std.net
+import std.time
+import tls
 
 pub enum H2StreamEvent {
 	Headers(U32, List[HpackHeader], Bool)
@@ -13,39 +16,75 @@ pub enum H2StreamEvent {
 	GoAway(U32, H2ErrorCode, String)
 }
 
-const H2_SEND_CHUNK_BYTES: I64 = 65536
-
 /// Stream-level event emitted by `H2Conn.ReadEvent`.
 
-fun SendAllRaw(stream: net.TcpStream, data: List[U8]) -> Unit ! H2Error {
-	if data.Len() == 0 { return .Ok(.()) }
-	let total = data.Len()
-	var pos: I64 = 0
-	for pos < total {
-		let end = if pos + H2_SEND_CHUNK_BYTES < total { pos + H2_SEND_CHUNK_BYTES } else { total }
-		let chunk = BytesRangeToString(data, pos, end)
-		match stream.SendAll(chunk) {
-			.Ok(_) => {}
-			.Err(e) => {
-				return .Err(.IoError(e))
-			}
-		}
-		pos = end
-	}
-	.Ok(.())
+/// Defaulted HTTP/2 client options (plaintext `h2c` unless `tlsEnabled` is set).
+pub struct H2ClientOptions {
+	pub host: String = "127.0.0.1"
+	pub port: I64 = 0
+	pub tlsEnabled: Bool = false
+	pub rootCaPem: String = ""
+	pub serverName: String = ""
+	pub readTimeoutMs: I64 = 0
+	pub writeTimeoutMs: I64 = 0
+	pub connectTimeoutMs: I64 = 10000
 }
 
-fun DropFrontU8(buf: List[U8], count: I64) -> List[U8] {
-	if count <= 0 { return buf }
-	if count >= buf.Len() {
-		let empty: List[U8] = []
-		return empty
+def H2ClientOptions {
+	/// Returns conservative plaintext defaults (`127.0.0.1:0`, no timeouts).
+	pub fun Default() -> H2ClientOptions {
+		H2ClientOptions{
+			host: "127.0.0.1"
+			port: 0
+			tlsEnabled: false
+			rootCaPem: ""
+			serverName: ""
+			readTimeoutMs: 0
+			writeTimeoutMs: 0
+			connectTimeoutMs: 10000
+		}
 	}
-	SliceListU8(buf, count, buf.Len())
+}
+
+/// Defaulted HTTP/2 server options (plaintext `h2c` unless `tlsEnabled` + PEM are set).
+pub struct H2ServerOptions {
+	pub tlsEnabled: Bool = false
+	pub certPem: String = ""
+	pub keyPem: String = ""
+	pub readTimeoutMs: I64 = 0
+	pub writeTimeoutMs: I64 = 0
+}
+
+def H2ServerOptions {
+	/// Returns conservative plaintext defaults.
+	pub fun Default() -> H2ServerOptions {
+		H2ServerOptions{
+			tlsEnabled: false
+			certPem: ""
+			keyPem: ""
+			readTimeoutMs: 0
+			writeTimeoutMs: 0
+		}
+	}
+}
+
+fun ResolveSocketAddr(host: String, port: I64) -> net.SocketAddr ! H2Error {
+	if port < 0 || port > 65535 {
+		return .Err(.IoError("invalid port: " + I64ToString(port)))
+	}
+	if let .Some(addr) = net.SocketAddr.FromHostPort(host, port as U16) {
+		return .Ok(addr)
+	}
+	let ips = match net.Resolve(host) {
+		.Ok(list) => list
+		.Err(e) => return .Err(.IoError(e.ToString()))
+	}
+	if ips.Len() == 0 { return .Err(.IoError("failed to resolve host: " + host)) }
+	.Ok(net.SocketAddr.New(ips[0], port as U16))
 }
 
 pub struct H2Conn {
-	stream: net.TcpStream
+	stream: Transport
 	pub isClient: Bool
 	pub localSettings: H2Settings
 	pub peerSettings: H2Settings
@@ -68,15 +107,22 @@ def H2Conn {
 	// H2Conn: Bidirectional RFC 9113 Connection Engine
 	// ============================================================================
 
-	/// Bidirectional RFC 9113 HTTP/2 connection backed by `std.net.TcpStream`.
+	/// Bidirectional RFC 9113 HTTP/2 connection backed by a plaintext or TLS 1.3 `Transport`.
 
-	/// Performs a client-side HTTP/2 prior-knowledge (`h2c`) handshake over `stream`.
+	/// Performs a client-side HTTP/2 prior-knowledge (`h2c`) handshake over a raw TCP `stream`.
 	pub fun ClientHandshake(stream: net.TcpStream) -> H2Conn ! H2Error {
-		_ = stream.SetNoDelay(true)
+		var tcp = stream
+		_ = tcp.SetNoDelay(true)
+		H2Conn.ClientHandshakeTransport(Transport.Plain(tcp))
+	}
+
+	/// Performs a client-side HTTP/2 handshake over an established `Transport`
+	/// (prior-knowledge over plaintext or ALPN-negotiated `h2` over TLS).
+	pub fun ClientHandshakeTransport(transport: Transport) -> H2Conn ! H2Error {
 		var local = H2Settings.Default()
 		local.enablePush = false
 		var conn = H2Conn{
-			stream: stream
+			stream: transport
 			isClient: true
 			localSettings: local
 			peerSettings: H2Settings.Default()
@@ -94,20 +140,28 @@ def H2Conn {
 			closed: false
 		}
 		// 1. Send 24-byte HTTP/2 client connection preface.
-		_ = try SendAllRaw(conn.stream, StringToBytes(H2_CLIENT_PREFACE))
+		match conn.stream.WriteString(H2_CLIENT_PREFACE) {
+			.Ok(_) => {}
+			.Err(e) => return .Err(.IoError(e.ToString()))
+		}
 		// 2. Send client initial SETTINGS frame (disable server push).
 		let initSettings: List[H2Setting] = [H2Setting.New(H2_SETTING_ENABLE_PUSH, 0u32), H2Setting.New(H2_SETTING_INITIAL_WINDOW_SIZE, local.initialWindowSize as U32), H2Setting.New(H2_SETTING_MAX_FRAME_SIZE, local.maxFrameSize as U32)]
 		_ = try conn.SendFrame(H2Frame.Settings(initSettings))
 		.Ok(conn)
 	}
 
-	/// Performs a server-side HTTP/2 prior-knowledge (`h2c`) handshake over `stream`.
-
+	/// Performs a server-side HTTP/2 prior-knowledge (`h2c`) handshake over a raw TCP `stream`.
 	pub fun ServerHandshake(stream: net.TcpStream) -> H2Conn ! H2Error {
-		_ = stream.SetNoDelay(true)
+		var tcp = stream
+		_ = tcp.SetNoDelay(true)
+		H2Conn.ServerHandshakeTransport(Transport.Plain(tcp))
+	}
+
+	/// Performs a server-side HTTP/2 handshake over an established `Transport`.
+	pub fun ServerHandshakeTransport(transport: Transport) -> H2Conn ! H2Error {
 		let local = H2Settings.Default()
 		var conn = H2Conn{
-			stream: stream
+			stream: transport
 			isClient: false
 			localSettings: local
 			peerSettings: H2Settings.Default()
@@ -126,10 +180,10 @@ def H2Conn {
 		}
 		// 1. Read and validate exact 24-byte client preface.
 		_ = try conn.EnsureReadBytes(24)
-		let gotPreface = BytesRangeToString(conn.readBuf, conn.readPos, conn.readPos + 24)
+		let gotPreface = conn.readBuf[conn.readPos..conn.readPos + 24]
 		conn.readPos += 24
 		conn.CompactReadBuf()
-		if gotPreface != H2_CLIENT_PREFACE {
+		if gotPreface != H2_CLIENT_PREFACE.Bytes() {
 			_ = conn.SendFrame(H2Frame.GoAway(0u32, .ProtocolError, "invalid preface"))
 			conn.Close()
 			return .Err(.InvalidPreface)
@@ -146,13 +200,15 @@ def H2Conn {
 		self.closed
 	}
 
-	/// Sets the underlying TCP read timeout in milliseconds (`0` disables timeout).
+	/// Sets the underlying read timeout in milliseconds (`0` disables timeout; TLS timeouts
+	/// are configured at handshake time and this is a no-op for TLS transports).
 
 	pub fun SetReadTimeoutMs(var self, ms: I64) {
 		self.stream.SetReadTimeoutMs(ms)
 	}
 
-	/// Sets the underlying TCP write timeout in milliseconds (`0` disables timeout).
+	/// Sets the underlying write timeout in milliseconds (`0` disables timeout; TLS timeouts
+	/// are configured at handshake time and this is a no-op for TLS transports).
 
 	pub fun SetWriteTimeoutMs(var self, ms: I64) {
 		self.stream.SetWriteTimeoutMs(ms)
@@ -172,7 +228,10 @@ def H2Conn {
 	pub fun SendFrame(var self, frame: H2Frame) -> Unit ! H2Error {
 		if self.closed { return .Err(.IoError("connection is closed")) }
 		let wire = try EncodeH2Frame(frame)
-		SendAllRaw(self.stream, wire)
+		match self.stream.WriteBytes(wire) {
+			.Ok(_) => .Ok(.())
+			.Err(e) => .Err(.IoError(e.ToString()))
+		}
 	}
 
 	fun CompactReadBuf(var self) {
@@ -192,13 +251,12 @@ def H2Conn {
 
 	fun EnsureReadBytes(var self, minBytes: I64) -> Unit ! H2Error {
 		for self.readBuf.Len() - self.readPos < minBytes {
-			match self.stream.Recv(16384) {
-				.Ok(chunk) => {
-					if chunk.Len() == 0 { return .Err(.UnexpectedEof) }
-					AppendStringBytes(self.readBuf, chunk)
+			match self.stream.ReadInto(self.readBuf, 16384) {
+				.Ok(got) => {
+					if got == 0 { return .Err(.UnexpectedEof) }
 				}
 				.Err(e) => {
-					return .Err(.IoError(e))
+					return .Err(.IoError(e.ToString()))
 				}
 			}
 		}
@@ -544,6 +602,7 @@ pub fun AllocateClientStreamId(var nextStreamId: U32) -> U32 ! H2Error {
 pub struct H2Client {
 	pub conn: H2Conn
 	pub authority: String
+	pub scheme: String
 	nextStreamId: U32
 }
 
@@ -552,15 +611,52 @@ def H2Client {
 
 	/// Connects to `host:port` over TCP and completes the HTTP/2 prior-knowledge (`h2c`) handshake.
 	pub fun Connect(host: String, port: I64) -> H2Client ! H2Error {
-		let tcp = match net.TcpStream.Connect(host, port) {
-			.Ok(s) => s
+		var opts = H2ClientOptions.Default()
+		opts.host = host
+		opts.port = port
+		H2Client.ConnectWithOptions(opts)
+	}
+
+	/// Connects to `host:port` using full options: plaintext `h2c` by default, or verified
+	/// TLS 1.3 with mandatory ALPN `"h2"` when `opts.tlsEnabled` is true.
+	///
+	/// A TLS handshake/verification/ALPN failure is returned as an error and never
+	/// downgrades to plaintext.
+	pub fun ConnectWithOptions(opts: H2ClientOptions) -> H2Client ! H2Error {
+		var tcfg = TransportConfig.Default()
+		tcfg.host = opts.host
+		tcfg.port = opts.port
+		tcfg.tlsEnabled = opts.tlsEnabled
+		tcfg.rootCaPem = opts.rootCaPem
+		tcfg.serverName = opts.serverName
+		tcfg.readTimeoutMs = opts.readTimeoutMs
+		tcfg.writeTimeoutMs = opts.writeTimeoutMs
+		tcfg.connectTimeoutMs = opts.connectTimeoutMs
+		if opts.tlsEnabled {
+			let alpn: List[String] = ["h2"]
+			tcfg.alpnProtocols = alpn
+			tcfg.requireAlpn = "h2"
+		}
+		let transport = match ConnectTransport(tcfg) {
+			.Ok(t) => t
+			.Err(e) => return .Err(.IoError(e.ToString()))
+		}
+		let conn = match H2Conn.ClientHandshakeTransport(transport) {
+			.Ok(c) => c
 			.Err(e) => {
-				return .Err(.IoError(e))
+				var t = transport
+				t.Close()
+				return .Err(e)
 			}
 		}
-		let conn = try H2Conn.ClientHandshake(tcp)
-		let authority = host + ":" + I64ToString(port)
-		.Ok(H2Client{ conn: conn; authority: authority; nextStreamId: 1u32 })
+		let authority = opts.host + ":" + I64ToString(opts.port)
+		let scheme = if opts.tlsEnabled { "https" } else { "http" }
+		.Ok(H2Client{
+			conn: conn
+			authority: authority
+			scheme: scheme
+			nextStreamId: 1u32
+		})
 	}
 
 	/// Sets the underlying TCP read timeout in milliseconds (`0` disables timeout).
@@ -600,7 +696,7 @@ def H2Client {
 		let sid = try self.TryNextStreamId()
 		let allHeaders: List[HpackHeader] = List[HpackHeader].WithCapacity(4 + extraHeaders.Len())
 		allHeaders.Push(HpackHeader.New(":method", method))
-		allHeaders.Push(HpackHeader.New(":scheme", "http"))
+		allHeaders.Push(HpackHeader.New(":scheme", self.scheme))
 		allHeaders.Push(HpackHeader.New(":path", path))
 		allHeaders.Push(HpackHeader.New(":authority", self.authority))
 		allHeaders.AppendAll(extraHeaders)
@@ -729,7 +825,9 @@ def PartialH2Request {
 
 pub struct H2Server {
 	listener: net.TcpListener
+	pub tlsEnabled: Bool
 	closed: Bool
+	tlsConfig: ?tls.TlsServerConfig
 }
 
 def H2Server {
@@ -737,25 +835,76 @@ def H2Server {
 
 	/// Binds and listens on `host:port` (pass `0` for an ephemeral port).
 	pub fun Bind(host: String, port: I64) -> H2Server ! H2Error {
-		match net.TcpListener.Listen(host, port) {
-			.Ok(l) => .Ok(H2Server{ listener: l; closed: false })
-			.Err(e) => .Err(.IoError(e))
+		H2Server.BindWithOptions(host, port, H2ServerOptions.Default())
+	}
+
+	/// Binds and listens using full options: plaintext `h2c` by default, or TLS 1.3 with
+	/// mandatory ALPN `"h2"` when `opts.tlsEnabled` is true and `certPem`/`keyPem` are provided.
+	pub fun BindWithOptions(host: String, port: I64, opts: H2ServerOptions) -> H2Server ! H2Error {
+		if !opts.tlsEnabled { return H2Server.BindInternal(host, port, .None) }
+		let cfg = match tls.TlsServerConfig.FromEd25519Pem(opts.certPem, opts.keyPem) {
+			.Ok(c) => c
+			.Err(e) => return .Err(.IoError("invalid TLS server certificate/key PEM: " + e))
+		}
+		H2Server.BindTls(host, port, cfg)
+	}
+
+	/// Binds and listens for HTTP/2 over TLS 1.3 using a pre-built `tls.TlsServerConfig`.
+	///
+	/// ALPN is restricted to `"h2"` and clients that do not negotiate `"h2"` are rejected.
+	pub fun BindTls(host: String, port: I64, tlsConfig: tls.TlsServerConfig) -> H2Server ! H2Error {
+		var cfg = tlsConfig
+		let alpn: List[String] = ["h2"]
+		cfg.alpnProtocols = alpn
+		H2Server.BindInternal(host, port, .Some(cfg))
+	}
+
+	fun BindInternal(host: String, port: I64, tlsConfig: ?tls.TlsServerConfig) -> H2Server ! H2Error {
+		let addr = try ResolveSocketAddr(host, port)
+		match net.TcpListener.Listen(addr) {
+			.Ok(l) => {
+				let isTls = match tlsConfig {
+					.Some(_) => true
+					.None => false
+				}
+				.Ok(H2Server{
+					listener: l
+					tlsEnabled: isTls
+					closed: false
+					tlsConfig: tlsConfig
+				})
+			}
+			.Err(e) => .Err(.IoError(e.ToString()))
 		}
 	}
 
 	/// Returns the actual bound TCP port.
 
 	pub fun Port(self) -> I64 {
-		self.listener.Port()
+		self.listener.Port() as I64
 	}
 
-	/// Accepts one TCP connection and completes the server-side HTTP/2 handshake.
+	/// Accepts one TCP connection and completes the server-side HTTP/2 (or TLS 1.3 + ALPN `h2`) handshake.
 
 	pub fun AcceptConn(self) -> H2Conn ! H2Error {
 		let tcp = match self.listener.Accept() {
 			.Ok(s) => s
 			.Err(e) => {
-				return .Err(.IoError(e))
+				return .Err(.IoError(e.ToString()))
+			}
+		}
+		if let .Some(cfg) = self.tlsConfig {
+			let transport = match AcceptTlsTransport(tcp, cfg, "h2") {
+				.Ok(t) => t
+				.Err(e) => return .Err(.IoError(e.ToString()))
+			}
+			match H2Conn.ServerHandshakeTransport(transport) {
+				.Ok(c) => return .Ok(c)
+				.Err(e) => {
+					var t = transport
+					t.Close()
+					return .Err(e)
+				}
 			}
 		}
 		H2Conn.ServerHandshake(tcp)

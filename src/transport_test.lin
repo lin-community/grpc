@@ -1,0 +1,725 @@
+@file:When(BuildTarget.IS_TEST && BuildTarget.HAS_NET)
+
+import std.net
+import std.testing
+import tls
+
+fun TlsTestCertPem(cfg: tls.TlsServerConfig) -> String {
+	tls.EncodePemBlock("CERTIFICATE", cfg.certChainDer[0])
+}
+
+fun AssertSlicesEq(t: ^testing.Test, got: List[U8], expected: List[U8], label: String) {
+	t.Assert(got.AsSlice() == expected.AsSlice(), label + ": byte mismatch")
+}
+
+// ============================================================================
+// Backward-Compatible Defaulted Struct Literals (RW-3)
+// ============================================================================
+
+@Test
+fun TestTransportOptionsLegacyLiterals(t: ^testing.Test) {
+	// Existing plaintext-only literals must keep compiling; new TLS fields default to off/empty.
+	let clientLegacy = H2ClientOptions{
+		host: "127.0.0.1"
+		port: 8080
+		readTimeoutMs: 500
+		writeTimeoutMs: 500
+		connectTimeoutMs: 2000
+	}
+	t.Assert(!clientLegacy.tlsEnabled)
+	t.Equal(clientLegacy.rootCaPem, "")
+	t.Equal(clientLegacy.serverName, "")
+
+	let serverLegacy = H2ServerOptions{ readTimeoutMs: 100 }
+	t.Assert(!serverLegacy.tlsEnabled)
+	t.Equal(serverLegacy.certPem, "")
+	t.Equal(serverLegacy.keyPem, "")
+
+	let grpcClientLegacy = GrpcClientOptions{
+		host: "127.0.0.1"
+		port: 9090
+		maxMessageSize: 1024
+		defaultTimeoutNs: 5000
+		readTimeoutMs: 250
+		writeTimeoutMs: 250
+		connectTimeoutMs: 2000
+	}
+	t.Assert(!grpcClientLegacy.tlsEnabled)
+	t.Equal(grpcClientLegacy.rootCaPem, "")
+	t.Equal(grpcClientLegacy.serverName, "")
+
+	let grpcServerLegacy = GrpcServerOptions{ maxMessageSize: 2048; readTimeoutMs: 100 }
+	t.Assert(!grpcServerLegacy.tlsEnabled)
+	t.Equal(grpcServerLegacy.certPem, "")
+	t.Equal(grpcServerLegacy.keyPem, "")
+
+	let transportLegacy = TransportConfig{
+		host: "127.0.0.1"
+		port: 8080
+		readTimeoutMs: 100
+		writeTimeoutMs: 100
+	}
+	t.Assert(!transportLegacy.tlsEnabled)
+	t.Equal(transportLegacy.rootCaPem, "")
+	t.Equal(transportLegacy.serverName, "")
+	t.Equal(transportLegacy.requireAlpn, "")
+
+	let h2Defaults = H2ClientOptions.Default()
+	t.Assert(!h2Defaults.tlsEnabled)
+	t.Equal(h2Defaults.rootCaPem, "")
+	t.Equal(h2Defaults.serverName, "")
+	let grpcDefaults = GrpcClientOptions.Default()
+	t.Assert(!grpcDefaults.tlsEnabled)
+	t.Equal(grpcDefaults.maxMessageSize, GRPC_DEFAULT_MAX_MESSAGE_SIZE)
+	let transportDefaults = TransportConfig.Default()
+	t.Assert(!transportDefaults.tlsEnabled)
+}
+
+// ============================================================================
+// Transport Plain Loopback
+// ============================================================================
+
+@Test
+fun TestTransportPlainLoopbackAndConnect(t: ^testing.Test) {
+	var listener = match net.TcpListener.Listen(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0u16)) {
+		.Ok(l) => l
+		.Err(e) => {
+			t.Fail("transport listen failed: " + e.ToString())
+			return
+		}
+	}
+	let port = listener.Port() as I64
+	let serverTask = spawn {
+		let tcp = match listener.Accept() {
+			.Ok(s) => s
+			.Err(_) => return false
+		}
+		var tr = Transport.Plain(tcp)
+		defer {
+			tr.Close()
+		}
+		let buf: List[U8] = []
+		let n = match tr.ReadInto(buf, 4096) {
+			.Ok(got) => got
+			.Err(_) => return false
+		}
+		if n == 0 { return false }
+		match tr.WriteBytes(buf) {
+			.Ok(_) => {}
+			.Err(_) => return false
+		}
+		let more: List[U8] = []
+		let n2 = match tr.ReadInto(more, 4096) {
+			.Ok(got) => got
+			.Err(_) => return false
+		}
+		if n2 == 0 { return false }
+		match tr.WriteAll(more.AsSlice()) {
+			.Ok(_) => {}
+			.Err(_) => return false
+		}
+		let text: List[U8] = []
+		let n3 = match tr.ReadInto(text, 4096) {
+			.Ok(got) => got
+			.Err(_) => return false
+		}
+		if n3 == 0 { return false }
+		match tr.WriteString(String.FromBytes(text.AsSlice())) {
+			.Ok(_) => {}
+			.Err(_) => return false
+		}
+		true
+	}
+	var cfg = TransportConfig{
+		host: "127.0.0.1"
+		port: port
+		readTimeoutMs: 3000
+		writeTimeoutMs: 3000
+	}
+	var tr = match ConnectTransport(cfg) {
+		.Ok(x) => x
+		.Err(e) => {
+			t.Fail("plain connect failed: " + e.ToString())
+			return
+		}
+	}
+	t.Assert(!tr.IsTls())
+	t.Equal(tr.NegotiatedAlpn(), "")
+
+	let payload: List[U8] = [1u8, 2u8, 3u8, 0xFEu8, 0xFFu8]
+	match tr.WriteBytes(payload) {
+		.Ok(_) => {}
+		.Err(e) => t.Fail("WriteBytes failed: " + e.ToString())
+	}
+	let echo: List[U8] = List[U8].WithCapacity(64)
+	var got: I64 = 0
+	for got < payload.Len() {
+		match tr.ReadInto(echo, 64) {
+			.Ok(n) => {
+				if n == 0 { break }
+				got += n
+			}
+			.Err(e) => {
+				t.Fail("ReadInto failed: " + e.ToString())
+				break
+			}
+		}
+	}
+	AssertSlicesEq(t, echo, payload, "WriteBytes echo")
+
+	let payload2: List[U8] = [0x10u8, 0x20u8, 0x30u8]
+	match tr.WriteAll(payload2.AsSlice()) {
+		.Ok(_) => {}
+		.Err(e) => t.Fail("WriteAll failed: " + e.ToString())
+	}
+	echo.Clear()
+	got = 0
+	for got < payload2.Len() {
+		match tr.ReadInto(echo, 64) {
+			.Ok(n) => {
+				if n == 0 { break }
+				got += n
+			}
+			.Err(e) => {
+				t.Fail("ReadInto2 failed: " + e.ToString())
+				break
+			}
+		}
+	}
+	AssertSlicesEq(t, echo, payload2, "WriteAll echo")
+
+	let text = "transport-text"
+	match tr.WriteString(text) {
+		.Ok(_) => {}
+		.Err(e) => t.Fail("WriteString failed: " + e.ToString())
+	}
+	echo.Clear()
+	got = 0
+	for got < text.Len() {
+		match tr.ReadInto(echo, 64) {
+			.Ok(n) => {
+				if n == 0 { break }
+				got += n
+			}
+			.Err(e) => {
+				t.Fail("ReadInto3 failed: " + e.ToString())
+				break
+			}
+		}
+	}
+	t.Equal(String.FromBytes(echo.AsSlice()), text)
+	tr.Close()
+	listener.Close()
+	t.Assert(serverTask.Join())
+}
+
+// ============================================================================
+// HTTP/2 over TLS 1.3 (ALPN "h2")
+// ============================================================================
+
+@When(BuildTarget.HAS_NET)
+@Test
+fun TestHttp2TlsLoopbackAlpnFlowControlAndCompaction(t: ^testing.Test) {
+	var srvCfg = match tls.TlsServerConfig.SelfSignedEd25519("localhost", ["localhost"], ["127.0.0.1"]) {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail("self-signed config failed: " + e)
+			return
+		}
+	}
+	let certPem = TlsTestCertPem(srvCfg)
+	var srv = match H2Server.BindTls("127.0.0.1", 0, srvCfg) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail("TLS bind failed: " + e.Message())
+			return
+		}
+	}
+	defer {
+		srv.Close()
+	}
+	t.Assert(srv.tlsEnabled)
+	let port = srv.Port()
+	let serverTask = spawn {
+		_ = srv.ServeOne((req: H2Request) => {
+			let hdrs: List[HpackHeader] = [HpackHeader.New("x-echo-path", req.path)]
+			H2Response.New(200, hdrs, req.body, [])
+		})
+	}
+
+	var opts = H2ClientOptions.Default()
+	opts.host = "127.0.0.1"
+	opts.port = port
+	opts.tlsEnabled = true
+	opts.rootCaPem = certPem
+	opts.serverName = "localhost"
+	opts.readTimeoutMs = 5000
+	opts.writeTimeoutMs = 5000
+	var client = match H2Client.ConnectWithOptions(opts) {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail("TLS H2 connect failed: " + e.Message())
+			return
+		}
+	}
+	t.Assert(client.conn.stream.IsTls())
+	t.Equal(client.conn.stream.NegotiatedAlpn(), "h2")
+	t.Equal(client.scheme, "https")
+
+	// Flow-control crossing payload over TLS 1.3 records + multiple DATA frames.
+	let bigBody: List[U8] = List[U8].WithCapacity(72000)
+	var i: I64 = 0
+	for i < 72000 {
+		bigBody.Push((i % 251) as U8)
+		i += 1
+	}
+	match client.Request("POST", "/tls-big", [], bigBody) {
+		.Ok(resp) => {
+			t.Equal(resp.status, 200)
+			t.Equal(resp.body.Len(), 72000)
+			t.Equal(resp.body[71999] as I64, 71999 % 251)
+		}
+		.Err(e) => t.Fail("TLS big H2 request failed: " + e.Message())
+	}
+
+	// Multiplexed requests + read-buffer compaction bound across many sequential frames.
+	let s1 = match client.StartRequest("POST", "/tls/m/1", [], [0x01u8, 0x02u8]) {
+		.Ok(id) => id
+		.Err(e) => {
+			t.Fail("TLS StartRequest 1 failed: " + e.Message())
+			return
+		}
+	}
+	let s2 = match client.StartRequest("POST", "/tls/m/2", [], [0x03u8, 0x04u8]) {
+		.Ok(id) => id
+		.Err(e) => {
+			t.Fail("TLS StartRequest 2 failed: " + e.Message())
+			return
+		}
+	}
+	match client.CollectResponses([s1, s2]) {
+		.Ok(m) => {
+			match m.Get(s1) {
+				.Some(r) => AssertSlicesEq(t, r.body, [0x01u8, 0x02u8], "TLS stream 1")
+				.None => t.Fail("missing TLS stream 1 response")
+			}
+			match m.Get(s2) {
+				.Some(r) => AssertSlicesEq(t, r.body, [0x03u8, 0x04u8], "TLS stream 2")
+				.None => t.Fail("missing TLS stream 2 response")
+			}
+		}
+		.Err(e) => t.Fail("TLS multiplex collect failed: " + e.Message())
+	}
+	var reqCount: I64 = 0
+	for reqCount < 80 {
+		match client.Request("GET", "/tls/compact/" + I64ToString(reqCount), [], []) {
+			.Ok(resp) => t.Equal(resp.status, 200)
+			.Err(e) => {
+				t.Fail("TLS sequential request failed: " + e.Message())
+				break
+			}
+		}
+		reqCount += 1
+	}
+	t.Assert(client.conn.readBuf.Len() < 65536, "read buffer must stay bounded after frame compaction")
+	t.Assert(client.conn.readPos <= client.conn.readBuf.Len())
+	client.Close()
+	serverTask.Join()
+}
+
+@When(BuildTarget.HAS_NET)
+@Test
+fun TestGrpcTlsLoopbackUnaryStreamingAndMultiplexing(t: ^testing.Test) {
+	var srvCfg = match tls.TlsServerConfig.SelfSignedEd25519("localhost", ["localhost"], ["127.0.0.1"]) {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail("self-signed config failed: " + e)
+			return
+		}
+	}
+	let certPem = TlsTestCertPem(srvCfg)
+	var srv = match GrpcServer.BindTls("127.0.0.1", 0, srvCfg) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail("gRPC TLS bind failed: " + e.Format())
+			return
+		}
+	}
+	defer {
+		srv.Close()
+	}
+	t.Assert(srv.tlsEnabled)
+	let port = srv.Port()
+	srv.RegisterUnary("/tls.Echo/Unary", (req: GrpcRequest) => {
+		var hdr = Metadata.New()
+		if let .Some(tok) = req.metadata.GetBin("auth-bin") {
+			hdr.SetBin("echo-auth-bin", tok)
+		}
+		GrpcResponse.OkWithMetadata(StringToBytes("tls:" + BytesToString(req.payload)), hdr, Metadata.New())
+	})
+	srv.RegisterServerStream("/tls.Echo/Stream", (req: GrpcRequest) => {
+		let prefix = BytesToString(req.payload)
+		GrpcResponse.OkStream([StringToBytes(prefix + "-1"), StringToBytes(prefix + "-2"), StringToBytes(prefix + "-3")])
+	})
+	srv.RegisterClientStream("/tls.Echo/Sum", (req: GrpcRequest) => {
+		let sb = StringBuilder.New()
+		var i: I64 = 0
+		for i < req.messages.Len() {
+			if i > 0 {
+				sb.Append(",")
+			}
+			sb.Append(BytesToString(req.messages[i]))
+			i += 1
+		}
+		GrpcResponse.Ok(StringToBytes(sb.Build()))
+	})
+	let serverTask = spawn {
+		_ = srv.ServeOne()
+	}
+
+	var opts = GrpcClientOptions.Default()
+	opts.host = "127.0.0.1"
+	opts.port = port
+	opts.tlsEnabled = true
+	opts.rootCaPem = certPem
+	opts.serverName = "localhost"
+	opts.readTimeoutMs = 5000
+	opts.writeTimeoutMs = 5000
+	var client = match GrpcClient.ConnectWithOptions(opts) {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail("gRPC TLS connect failed: " + e.Format())
+			return
+		}
+	}
+	t.Assert(client.h2.conn.stream.IsTls())
+	t.Equal(client.h2.conn.stream.NegotiatedAlpn(), "h2")
+	t.Equal(client.h2.scheme, "https")
+
+	var md = Metadata.New()
+	let token: List[U8] = [0xDEu8, 0xADu8, 0xBEu8, 0xEFu8]
+	md.SetBin("auth", token)
+	match client.Unary("/tls.Echo/Unary", StringToBytes("world"), md) {
+		.Ok(resp) => {
+			t.Assert(resp.status == .Ok)
+			t.Equal(BytesToString(resp.payload), "tls:world")
+			match resp.headers.GetBin("echo-auth-bin") {
+				.Some(got) => AssertSlicesEq(t, got, token, "TLS -bin metadata")
+				.None => t.Fail("missing TLS echo-auth-bin header")
+			}
+		}
+		.Err(e) => t.Fail("TLS unary failed: " + e.Format())
+	}
+	match client.ServerStream("/tls.Echo/Stream", StringToBytes("item"), Metadata.New()) {
+		.Ok(msgs) => {
+			t.Equal(msgs.Len(), 3)
+			t.Equal(BytesToString(msgs[0]), "item-1")
+			t.Equal(BytesToString(msgs[1]), "item-2")
+			t.Equal(BytesToString(msgs[2]), "item-3")
+		}
+		.Err(e) => t.Fail("TLS server stream failed: " + e.Format())
+	}
+	match client.ClientStream("/tls.Echo/Sum", [StringToBytes("a"), StringToBytes("b"), StringToBytes("c")], Metadata.New()) {
+		.Ok(resp) => t.Equal(BytesToString(resp.payload), "a,b,c")
+		.Err(e) => t.Fail("TLS client stream failed: " + e.Format())
+	}
+	let batch: List[GrpcRequest] = [GrpcRequest.Unary("/tls.Echo/Unary", StringToBytes("m1"), Metadata.New()), GrpcRequest.Unary("/tls.Echo/Unary", StringToBytes("m2"), Metadata.New()), GrpcRequest.Unary("/tls.Echo/Unary", StringToBytes("m3"), Metadata.New())]
+	match client.UnaryBatch(batch) {
+		.Ok(resps) => {
+			t.Equal(resps.Len(), 3)
+			t.Equal(BytesToString(resps[0].payload), "tls:m1")
+			t.Equal(BytesToString(resps[1].payload), "tls:m2")
+			t.Equal(BytesToString(resps[2].payload), "tls:m3")
+		}
+		.Err(e) => t.Fail("TLS UnaryBatch failed: " + e.Format())
+	}
+	client.Close()
+	serverTask.Join()
+}
+
+@When(BuildTarget.HAS_NET)
+@Test
+fun TestHttp2TlsRejectsUntrustedCertificateAndHostnameMismatch(t: ^testing.Test) {
+	var srvCfg = match tls.TlsServerConfig.SelfSignedEd25519("localhost", ["localhost"], ["127.0.0.1"]) {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail("self-signed config failed: " + e)
+			return
+		}
+	}
+	let certPem = TlsTestCertPem(srvCfg)
+
+	// Case 1: self-signed server cert not in system roots must reject handshake.
+	var srv1 = match H2Server.BindTls("127.0.0.1", 0, srvCfg) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail("TLS bind failed: " + e.Message())
+			return
+		}
+	}
+	let port1 = srv1.Port()
+	let task1 = spawn {
+		match srv1.AcceptConn() {
+			.Ok(c) => {
+				var conn = c
+				conn.Close()
+				false
+			}
+			.Err(_) => true
+		}
+	}
+	var badOpts = H2ClientOptions.Default()
+	badOpts.host = "127.0.0.1"
+	badOpts.port = port1
+	badOpts.tlsEnabled = true
+	badOpts.serverName = "localhost"
+	badOpts.readTimeoutMs = 5000
+	badOpts.writeTimeoutMs = 5000
+	match H2Client.ConnectWithOptions(badOpts) {
+		.Ok(c) => {
+			var cc = c
+			cc.Close()
+			t.Fail("untrusted self-signed certificate must be rejected")
+		}
+		.Err(e) => {
+			t.Assert(e.Message().Contains("tls") || e.Message().Contains("handshake"), "expected TLS rejection detail, got: " + e.Message())
+		}
+	}
+	srv1.Close()
+	_ = task1.Join()
+
+	// Case 2: trusted CA but serverName mismatch must reject handshake.
+	var srv2 = match H2Server.BindTls("127.0.0.1", 0, srvCfg) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail("TLS bind 2 failed: " + e.Message())
+			return
+		}
+	}
+	let port2 = srv2.Port()
+	let task2 = spawn {
+		match srv2.AcceptConn() {
+			.Ok(c) => {
+				var conn = c
+				conn.Close()
+				false
+			}
+			.Err(_) => true
+		}
+	}
+	var mismatchOpts = H2ClientOptions.Default()
+	mismatchOpts.host = "127.0.0.1"
+	mismatchOpts.port = port2
+	mismatchOpts.tlsEnabled = true
+	mismatchOpts.rootCaPem = certPem
+	mismatchOpts.serverName = "wrong-host.example"
+	mismatchOpts.readTimeoutMs = 5000
+	mismatchOpts.writeTimeoutMs = 5000
+	match H2Client.ConnectWithOptions(mismatchOpts) {
+		.Ok(c) => {
+			var cc = c
+			cc.Close()
+			t.Fail("hostname mismatch must be rejected")
+		}
+		.Err(e) => {
+			t.Assert(e.Message().Contains("tls") || e.Message().Contains("handshake"), "expected TLS hostname rejection detail, got: " + e.Message())
+		}
+	}
+	srv2.Close()
+	_ = task2.Join()
+
+	// Case 3: TLS requested against a plaintext h2c server must fail (never downgrade).
+	var plain = match H2Server.Bind("127.0.0.1", 0) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail("plain bind failed: " + e.Message())
+			return
+		}
+	}
+	let port3 = plain.Port()
+	let task3 = spawn {
+		_ = plain.ServeOne((_: H2Request) => H2Response.New(200, [], [], []))
+	}
+	var noDowngrade = H2ClientOptions.Default()
+	noDowngrade.host = "127.0.0.1"
+	noDowngrade.port = port3
+	noDowngrade.tlsEnabled = true
+	noDowngrade.rootCaPem = certPem
+	noDowngrade.serverName = "localhost"
+	noDowngrade.readTimeoutMs = 3000
+	noDowngrade.writeTimeoutMs = 3000
+	match H2Client.ConnectWithOptions(noDowngrade) {
+		.Ok(c) => {
+			var cc = c
+			cc.Close()
+			t.Fail("TLS client must never downgrade to plaintext")
+		}
+		.Err(_) => {}
+	}
+	plain.Close()
+	_ = task3.Join()
+}
+
+@When(BuildTarget.HAS_NET)
+@Test
+fun TestHttp2TlsRejectsAlpnMismatch(t: ^testing.Test) {
+	var srvCfg = match tls.TlsServerConfig.SelfSignedEd25519("localhost", ["localhost"], ["127.0.0.1"]) {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail("self-signed config failed: " + e)
+			return
+		}
+	}
+	let certPem = TlsTestCertPem(srvCfg)
+	// Raw TLS server with no ALPN configured (negotiated ALPN == "").
+	var listener = match net.TcpListener.Listen(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0u16)) {
+		.Ok(l) => l
+		.Err(e) => {
+			t.Fail("listener failed: " + e.ToString())
+			return
+		}
+	}
+	let port = listener.Port() as I64
+	let serverTask = spawn {
+		let tcp = match listener.Accept() {
+			.Ok(c) => c
+			.Err(_) => return false
+		}
+		match tls.TlsServer.Accept(tcp, srvCfg) {
+			.Ok(s) => {
+				var stream = s
+				stream.Close()
+				true
+			}
+			.Err(_) => {
+				var c = tcp
+				c.Close()
+				true
+			}
+		}
+	}
+	var opts = H2ClientOptions.Default()
+	opts.host = "127.0.0.1"
+	opts.port = port
+	opts.tlsEnabled = true
+	opts.rootCaPem = certPem
+	opts.serverName = "localhost"
+	opts.readTimeoutMs = 3000
+	opts.writeTimeoutMs = 3000
+	match H2Client.ConnectWithOptions(opts) {
+		.Ok(c) => {
+			var cc = c
+			cc.Close()
+			t.Fail("missing ALPN h2 must be rejected")
+		}
+		.Err(e) => t.Assert(e.Message().Contains("ALPN"), "expected ALPN mismatch error, got: " + e.Message())
+	}
+	listener.Close()
+	_ = serverTask.Join()
+}
+
+@When(BuildTarget.HAS_NET)
+@Test
+fun TestHttp2LoopbackIPv6(t: ^testing.Test) {
+	var srv = match H2Server.Bind("::1", 0) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Skip("IPv6 loopback unavailable: " + e.Message())
+			return
+		}
+	}
+	defer {
+		srv.Close()
+	}
+	let port = srv.Port()
+	let serverTask = spawn {
+		_ = srv.ServeOne((req: H2Request) => H2Response.New(200, [], req.body, []))
+	}
+	var client = match H2Client.Connect("::1", port) {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail("IPv6 H2 connect failed: " + e.Message())
+			return
+		}
+	}
+	let payload: List[U8] = [0xAAu8, 0xBBu8, 0xCCu8, 0xDDu8]
+	match client.Request("POST", "/ipv6", [], payload) {
+		.Ok(resp) => {
+			t.Equal(resp.status, 200)
+			AssertSlicesEq(t, resp.body, payload, "IPv6 echo body")
+		}
+		.Err(e) => t.Fail("IPv6 H2 request failed: " + e.Message())
+	}
+	client.Close()
+	serverTask.Join()
+}
+
+// ============================================================================
+// Transport @Bench
+// ============================================================================
+
+@Bench
+fun BenchTransportPlainRoundTrip1KB(b: ^testing.Bench) {
+	var listener = match net.TcpListener.Listen(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0u16)) {
+		.Ok(l) => l
+		.Err(_) => panic "bench: listen failed"
+	}
+	let port = listener.Port()
+	let payload: List[U8] = List[U8].WithCapacity(1024)
+	var i: I64 = 0
+	for i < 1024 {
+		payload.Push((i * 13 & 255) as U8)
+		i += 1
+	}
+	let serverTask = spawn {
+		let tcp = match listener.Accept() {
+			.Ok(c) => c
+			.Err(_) => return false
+		}
+		var tr = Transport.Plain(tcp)
+		defer {
+			tr.Close()
+		}
+		let echo: List[U8] = []
+		for true {
+			echo.Clear()
+			let n = match tr.ReadInto(echo, 4096) {
+				.Ok(got) => got
+				.Err(_) => return false
+			}
+			if n == 0 { return true }
+			match tr.WriteBytes(echo) {
+				.Ok(_) => {}
+				.Err(_) => return false
+			}
+		}
+		true
+	}
+	let clientTcp = match net.TcpStream.Connect(net.SocketAddr.New(net.IpAddr.LocalhostV4(), port)) {
+		.Ok(c) => c
+		.Err(_) => panic "bench: connect failed"
+	}
+	var tr = Transport.Plain(clientTcp)
+	let readBuf: List[U8] = List[U8].WithCapacity(2048)
+	b.SetBytes(2048)
+	b.Iter(() => {
+		match tr.WriteBytes(payload) {
+			.Ok(_) => {}
+			.Err(_) => b.Keep(false)
+		}
+		readBuf.Clear()
+		var got: I64 = 0
+		for got < 1024 {
+			let n = match tr.ReadInto(readBuf, 1024 - got) {
+				.Ok(v) => v
+				.Err(_) => 0
+			}
+			if n == 0 { break }
+			got += n
+		}
+		b.Keep(got)
+	})
+	tr.Close()
+	listener.Close()
+	_ = serverTask.Join()
+}

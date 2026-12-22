@@ -1,10 +1,10 @@
 # grpc
 
-Pure-Lin **RFC 9113 HTTP/2**, **RFC 7541 HPACK** (with full 256-symbol canonical Huffman coding), and **gRPC over HTTP/2 (`h2c`)** client and server library with **zero external dependencies**.
+Pure-Lin **RFC 9113 HTTP/2**, **RFC 7541 HPACK** (with full 256-symbol canonical Huffman coding), and **gRPC over HTTP/2** (`h2c` prior-knowledge or **TLS 1.3 with ALPN `"h2"`**) client and server library. Only dependency: the pure-Lin `lin-community/tls` package (zero FFI, zero native code).
 
 ## Features
 
-- **100% Pure Lin (`[pure]`)** — zero FFI, zero `@Extern`/`@Link`, zero external dependencies. Wire codecs (`hpack.lin`, `http2.lin`, `grpc.lin`) work across all targets; TCP transport (`H2Client`, `H2Server`, `GrpcClient`, `GrpcServer`) is gated via `@file:When(BuildTarget.HAS_NET)`.
+- **100% Pure Lin (`[pure]`)** — zero FFI, zero `@Extern`/`@Link`, only pure-Lin dependencies (`lin-community/tls`). Wire codecs (`hpack.lin`, `http2.lin`, `grpc.lin`) work across all targets; networked transport (`H2Client`, `H2Server`, `GrpcClient`, `GrpcServer`, `Transport`) is gated via `@file:When(BuildTarget.HAS_NET)`.
 - **RFC 7541 HPACK (`src/hpack.lin`)**:
   - 61-entry static table and FIFO dynamic table with RFC 7541 §4.1 32-byte entry overhead & eviction.
   - `N`-bit prefix integer codec (`EncodePrefixInt` / `DecodePrefixInt`).
@@ -14,20 +14,25 @@ Pure-Lin **RFC 9113 HTTP/2**, **RFC 7541 HPACK** (with full 256-symbol canonical
 - **RFC 9113 HTTP/2 (`src/http2.lin`, `src/http2_net.lin`)**:
   - Connection preface, 9-byte frame header, and all standard frame types (`DATA`, `HEADERS`, `PRIORITY`, `RST_STREAM`, `SETTINGS` + ACK, `PING` + ACK, `GOAWAY`, `WINDOW_UPDATE`, `CONTINUATION`).
   - `PADDED` and `PRIORITY` frame stripping, header block assembly across `CONTINUATION`, stream state machine, and connection/per-stream flow control (`65,535` default window + automatic `WINDOW_UPDATE` emission).
-  - Reusable multiplexed `H2Client` and `H2Server` over `std.net.TcpStream` (`h2c` prior-knowledge HTTP/2).
+  - Reusable multiplexed `H2Client` and `H2Server` over plaintext TCP (`h2c` prior-knowledge) or TLS 1.3 (`h2` negotiated via ALPN), using `std.net` v2 zero-copy reads/writes and head-offset read-buffer compaction.
+  - Unified `src/transport.lin` `Transport` (`Plain(net.TcpStream) | Tls(tls.TlsStream)`) with `ReadInto`, `WriteAll`, `WriteBytes`, `WriteString`, `SetTimeoutMs`, and `Close`.
+  - TLS 1.3 defaults to full certificate-chain + hostname verification (custom `rootCaPem` supported for private CAs/loopback tests) and **never downgrades to plaintext** on handshake, verification, or ALPN failure. `H2ClientOptions`/`H2ServerOptions`/`GrpcClientOptions`/`GrpcServerOptions`/`TransportConfig` TLS fields all have backward-compatible defaults (`tlsEnabled = false`, `rootCaPem = ""`, `serverName = ""`).
 - **gRPC over HTTP/2 (`src/grpc.lin`, `src/grpc_net.lin`)**:
   - 5-byte length-prefixed message framing (`compressedFlag + 4-byte BE length + payload`), multi-message stream framing, and max-message-size enforcement (`ResourceExhausted`).
   - All 17 canonical `GrpcStatus` codes (`Ok = 0` .. `Unauthenticated = 16`), HTTP-to-gRPC status mapping, `grpc-message` percent-encoding/decoding, and `grpc-timeout` (`H`/`M`/`S`/`m`/`u`/`n`).
   - Multi-value ASCII & `-bin` Base64 `Metadata` for request headers, response headers, and trailers.
-  - `GrpcClient` (`Connect`, `Unary`, `ServerStream`, `ClientStream`, `UnaryBatch`, `Close`) and `GrpcServer` (`Bind`, `RegisterUnary`, `RegisterServerStream`, `RegisterClientStream`, `ServeOne`, `Serve`, `Port`, `Close`) with Trailers-Only error responses.
+  - `GrpcClient` (`Connect`, `ConnectWithOptions`, `Unary`, `ServerStream`, `ClientStream`, `UnaryBatch`, `Close`) and `GrpcServer` (`Bind`, `BindWithOptions`, `BindTls`, `RegisterUnary`, `RegisterServerStream`, `RegisterClientStream`, `ServeOne`, `Serve`, `Port`, `Close`) with Trailers-Only error responses over `h2c` or TLS 1.3 (`h2`).
   - Operates on raw message bytes (`List[U8]`), pairing seamlessly with `protobuf`'s `EncodeProto()` / `DecodeProto()`.
 
 ## Installation
 
 ```toml
 [dependencies]
-grpc = "0.1.0"
+"lin-community/grpc" = "0.1.4"
+lin = ">=0.20.0"
 ```
+
+The pure-Lin `lin-community/tls` dependency is resolved transitively by `lin fetch .`.
 
 ## Quick Start
 
@@ -68,12 +73,35 @@ fun Main() {
 }
 ```
 
+## HTTP/2 over TLS (`h2`)
+
+Enable TLS 1.3 with mandatory ALPN `"h2"` via the options structs (all new TLS fields default to plaintext-compatible values):
+
+```lin
+var opts = grpc.GrpcClientOptions.Default()
+opts.host = "api.example.com"
+opts.port = 443
+opts.tlsEnabled = true
+opts.serverName = "api.example.com"
+// Optional: custom/private CA PEM bundle. System roots are used when empty.
+// opts.rootCaPem = caPem
+
+var client = match grpc.GrpcClient.ConnectWithOptions(opts) {
+	.Ok(c) => c
+	.Err(e) => { Println(e.Format()); return }
+}
+defer { client.Close() }
+```
+
+Servers can enable TLS with PEM files via `GrpcServer.BindWithOptions` (`tlsEnabled = true`, `certPem`, `keyPem`) or directly with a `tls.TlsServerConfig` via `GrpcServer.BindTls(host, port, tlsConfig)` / `H2Server.BindTls(...)`. Both sides enforce ALPN `"h2"`, verify the server certificate chain and hostname by default, and reject untrusted certificates, hostname mismatches, missing/mismatched ALPN, and plaintext downgrade attempts.
+
 ## Known Limitations
 
 - **Connect timeout**: `std.net.TcpStream.Connect` does not expose a connect-phase deadline; use `H2Conn.SetReadTimeoutMs`/`SetWriteTimeoutMs` or `H2Client.SetReadTimeoutMs`/`SetWriteTimeoutMs` for I/O timeouts.
 - **Multiplexed writes**: `H2Conn.SendData` waits synchronously for send-window availability when the peer window is exhausted, so concurrent streams on one connection serialize while waiting for `WINDOW_UPDATE`.
 - **Request buffering**: `H2Server.ServeConn` buffers each stream's request body before invoking the handler.
-- **h2c only**: transport uses plaintext HTTP/2 with prior knowledge (`h2c`); TLS is not supported.
+- **TLS timeouts**: TLS 1.3 handshake applies the configured read/write timeouts to the underlying socket; `SetReadTimeoutMs`/`SetWriteTimeoutMs` after connect are no-ops for established TLS streams (plaintext `h2c` supports live updates).
+- **ALPN**: TLS HTTP/2 requires ALPN `"h2"`; servers without `"h2"` and clients that omit it are rejected.
 - **Fully buffered streaming APIs**: `ServerStream` and `ClientStream` buffer complete streams in memory rather than streaming incrementally.
 - **Message-size checks after buffering**: `maxMessageSize` is enforced only after the full message has been buffered, and inbound headers/metadata have no size limit.
 
@@ -84,6 +112,8 @@ lin fmt -w .
 lin fmt --check
 lin check --deny-warnings
 lin test --no-cache
+lin test --no-cache --race
+lin bench . --samples 5 --time 200ms
 ```
 
 ## License

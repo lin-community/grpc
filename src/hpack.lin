@@ -524,9 +524,8 @@ def HuffmanCodec {
 }
 
 // Thread-safe lazy singleton for Huffman codec tables/trie, initialized once on first use.
-// WORKAROUND(lin): see LIN_ISSUES.md #ISSUE-029 — a module-level `Mutex[?LocalStruct]` global in a
-// dependency package gets an undersized valBuf. Keep the lock and cache as separate
-// literal-initialized globals instead.
+// A lock-free atomic fast path guards a separate literal-initialized cache global; contended
+// callers build an independent codec rather than spinning on a cooperative lock.
 unsafe var hpackHuffmanLock: atomic.Bool = atomic.Bool.New(false)
 unsafe var hpackHuffmanCache: ?HuffmanCodec = .None
 

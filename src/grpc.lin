@@ -175,6 +175,13 @@ fun StripBase64Padding(s: String) -> String {
 	s.Slice(0, end)
 }
 
+fun DecodeGrpcBase64(raw: String) -> List[U8] ! encoding.EncodingError {
+	let rem = raw.Len() % 4
+	if rem == 2 { return encoding.Base64Decode(raw + "==") }
+	if rem == 3 { return encoding.Base64Decode(raw + "=") }
+	encoding.Base64Decode(raw)
+}
+
 fun EndsWithBin(key: String) -> Bool {
 	key.Len() >= 4 && key.Slice(key.Len() - 4, key.Len()) == "-bin"
 }
@@ -243,7 +250,7 @@ def Metadata {
 	pub fun AppendBin(var self, key: String, data: List[U8]) {
 		let norm = AsciiLower(key)
 		let binKey = if EndsWithBin(norm) { norm } else { norm + "-bin" }
-		let encoded = StripBase64Padding(encoding.Base64Encode(BytesToString(data)))
+		let encoded = StripBase64Padding(encoding.Base64Encode(data.AsSlice()))
 		self.entries.Push(MetadataEntry{ key: binKey; value: encoded })
 	}
 
@@ -252,7 +259,7 @@ def Metadata {
 	pub fun SetBin(var self, key: String, data: List[U8]) {
 		let norm = AsciiLower(key)
 		let binKey = if EndsWithBin(norm) { norm } else { norm + "-bin" }
-		let encoded = StripBase64Padding(encoding.Base64Encode(BytesToString(data)))
+		let encoded = StripBase64Padding(encoding.Base64Encode(data.AsSlice()))
 		self.Set(binKey, encoded)
 	}
 
@@ -289,8 +296,8 @@ def Metadata {
 		let norm = AsciiLower(key)
 		let binKey = if EndsWithBin(norm) { norm } else { norm + "-bin" }
 		if let .Some(raw) = self.Get(binKey) {
-			if let .Ok(decoded) = encoding.Base64Decode(raw) {
-				return .Some(StringToBytes(decoded))
+			if let .Ok(decoded) = DecodeGrpcBase64(raw) {
+				return .Some(decoded)
 			}
 		}
 		.None
@@ -305,8 +312,8 @@ def Metadata {
 		let out: List[List[U8]] = []
 		var i: I64 = 0
 		for i < rawVals.Len() {
-			if let .Ok(decoded) = encoding.Base64Decode(rawVals[i]) {
-				out.Push(StringToBytes(decoded))
+			if let .Ok(decoded) = DecodeGrpcBase64(rawVals[i]) {
+				out.Push(decoded)
 			}
 			i += 1
 		}
