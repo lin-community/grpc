@@ -102,7 +102,7 @@ def H2FrameType {
 			.GoAway => "GOAWAY"
 			.WindowUpdate => "WINDOW_UPDATE"
 			.Continuation => "CONTINUATION"
-			.Unknown(v) => "UNKNOWN(" + I64ToString(v as I64) + ")"
+			.Unknown(v) => "UNKNOWN(" + (v as I64).ToString() + ")"
 		}
 	}
 }
@@ -188,7 +188,7 @@ def H2ErrorCode {
 			.EnhanceYourCalm => "ENHANCE_YOUR_CALM"
 			.InadequateSecurity => "INADEQUATE_SECURITY"
 			.Http11Required => "HTTP_1_1_REQUIRED"
-			.Unknown(v) => "UNKNOWN(" + I64ToString(v as I64) + ")"
+			.Unknown(v) => "UNKNOWN(" + (v as I64).ToString() + ")"
 		}
 	}
 }
@@ -217,9 +217,9 @@ def H2Error {
 			.FrameSizeError(msg) => "http2: frame size error: " + msg
 			.FlowControlError(msg) => "http2: flow control error: " + msg
 			.CompressionError(msg) => "http2: compression error: " + msg
-			.StreamClosed(sid) => "http2: stream " + I64ToString(sid as I64) + " is closed"
-			.RstStreamReceived(sid, code) => "http2: stream " + I64ToString(sid as I64) + " reset with " + code.Name()
-			.GoAwayReceived(lastSid, code, dbg) => "http2: GOAWAY(lastStream=" + I64ToString(lastSid as I64) + ", code=" + code.Name() + "): " + dbg
+			.StreamClosed(sid) => "http2: stream " + (sid as I64).ToString() + " is closed"
+			.RstStreamReceived(sid, code) => "http2: stream " + (sid as I64).ToString() + " reset with " + code.Name()
+			.GoAwayReceived(lastSid, code, dbg) => "http2: GOAWAY(lastStream=" + (lastSid as I64).ToString() + ", code=" + code.Name() + "): " + dbg
 			.IoError(msg) => "http2: I/O error: " + msg
 		}
 	}
@@ -554,7 +554,7 @@ pub fun DecodeH2FrameAt(data: List[U8], offset: I64, maxFrameSize: I64) -> struc
 	let payloadLen = ReadU24BE(data, offset)
 	let limit = if maxFrameSize > 0 { maxFrameSize } else { H2_DEFAULT_MAX_FRAME_SIZE }
 	if payloadLen > limit {
-		return .Err(.FrameSizeError("frame payload " + I64ToString(payloadLen) + " exceeds max " + I64ToString(limit)))
+		return .Err(.FrameSizeError("frame payload " + payloadLen.ToString() + " exceeds max " + limit.ToString()))
 	}
 	let totalLen = H2_FRAME_HEADER_LEN + payloadLen
 	if avail < totalLen { return .Err(.UnexpectedEof) }
@@ -779,11 +779,11 @@ def H2HeaderAssembler {
 		match frame.frameType {
 			.Headers => {
 				if self.inProgress {
-					return .Err(.ProtocolError("received HEADERS while waiting for CONTINUATION on stream " + I64ToString(self.streamId as I64)))
+					return .Err(.ProtocolError("received HEADERS while waiting for CONTINUATION on stream " + (self.streamId as I64).ToString()))
 				}
 				let frag = try ExtractHeaderBlockFragment(frame)
 				if frag.Len() > H2_MAX_HEADER_BLOCK_BYTES {
-					return .Err(.ProtocolError("header block exceeds " + I64ToString(H2_MAX_HEADER_BLOCK_BYTES) + " byte limit"))
+					return .Err(.ProtocolError("header block exceeds " + H2_MAX_HEADER_BLOCK_BYTES.ToString() + " byte limit"))
 				}
 				let endStream = frame.HasFlag(H2_FLAG_END_STREAM)
 				if frame.HasFlag(H2_FLAG_END_HEADERS) {
@@ -804,10 +804,10 @@ def H2HeaderAssembler {
 					return .Err(.ProtocolError("CONTINUATION stream ID mismatch"))
 				}
 				if self.continuationCount >= H2_MAX_CONTINUATION_FRAMES {
-					return .Err(.ProtocolError("too many CONTINUATION frames for header block (limit " + I64ToString(H2_MAX_CONTINUATION_FRAMES) + ")"))
+					return .Err(.ProtocolError("too many CONTINUATION frames for header block (limit " + H2_MAX_CONTINUATION_FRAMES.ToString() + ")"))
 				}
 				if frame.payload.Len() > H2_MAX_HEADER_BLOCK_BYTES - self.buf.Len() {
-					return .Err(.ProtocolError("header block exceeds " + I64ToString(H2_MAX_HEADER_BLOCK_BYTES) + " byte limit"))
+					return .Err(.ProtocolError("header block exceeds " + H2_MAX_HEADER_BLOCK_BYTES.ToString() + " byte limit"))
 				}
 				self.continuationCount += 1
 				self.buf.AppendAll(frame.payload)

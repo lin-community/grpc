@@ -619,7 +619,7 @@ fun TestHttp2StreamIdAllocationExhaustion(t: ^testing.Test) {
 	}
 	match AllocateClientStreamId(var next) {
 		.Err(.ProtocolError(msg)) => t.Assert(msg.Contains("exhausted"))
-		.Ok(sid) => t.Fail("expected exhaustion error, got stream ID " + I64ToString(sid as I64))
+		.Ok(sid) => t.Fail("expected exhaustion error, got stream ID " + (sid as I64).ToString())
 		_ => t.Fail("expected ProtocolError on stream ID exhaustion")
 	}
 	// Zero, even, and out-of-range counters must never produce valid stream IDs.
@@ -629,7 +629,7 @@ fun TestHttp2StreamIdAllocationExhaustion(t: ^testing.Test) {
 		var bad = badStarts[i]
 		match AllocateClientStreamId(var bad) {
 			.Err(.ProtocolError(_)) => {}
-			.Ok(sid) => t.Fail("expected error for invalid next stream ID " + I64ToString(badStarts[i] as I64) + ", got " + I64ToString(sid as I64))
+			.Ok(sid) => t.Fail("expected error for invalid next stream ID " + (badStarts[i] as I64).ToString() + ", got " + (sid as I64).ToString())
 			_ => t.Fail("expected ProtocolError for invalid next stream ID")
 		}
 		i += 1
@@ -761,10 +761,10 @@ fun TestHttp2InitialHeadersCleanedOnStreamClose(t: ^testing.Test) {
 	let streamCount: I64 = 64
 	var i: I64 = 0
 	for i < streamCount {
-		let resp = match client.Request("POST", "/cleanup/" + I64ToString(i), [], StringToBytes("payload")) {
+		let resp = match client.Request("POST", "/cleanup/" + i.ToString(), [], StringToBytes("payload")) {
 			.Ok(r) => r
 			.Err(e) => {
-				t.Fail("request " + I64ToString(i) + " failed: " + e.Message())
+				t.Fail("request " + i.ToString() + " failed: " + e.Message())
 				client.conn.Close()
 				serverTask.Join()
 				return
@@ -917,7 +917,7 @@ fun TestHttp2LoopbackLargeFlowControlAndMultiplexing(t: ^testing.Test) {
 	let serverTask = spawn {
 		_ = srv.ServeOne((req: H2Request) => {
 			let hdrs: List[HpackHeader] = [HpackHeader.New("content-type", "application/octet-stream"), HpackHeader.New("x-echo-path", req.path)]
-			let trailers: List[HpackHeader] = [HpackHeader.New("x-body-len", I64ToString(req.body.Len()))]
+			let trailers: List[HpackHeader] = [HpackHeader.New("x-body-len", req.body.Len().ToString())]
 			H2Response.New(200, hdrs, req.body, trailers)
 		})
 	}
@@ -1011,7 +1011,7 @@ fun TestGrpcLoopbackUnaryStreamingErrorsAndMultiplexing(t: ^testing.Test) {
 			respHdr.SetBin("echo-auth-bin", tok)
 		}
 		var respTr = Metadata.New()
-		respTr.Set("x-timeout-ns", I64ToString(req.timeoutNs))
+		respTr.Set("x-timeout-ns", req.timeoutNs.ToString())
 		let reply = StringToBytes("hello:" + BytesToString(req.payload))
 		GrpcResponse.OkWithMetadata(reply, respHdr, respTr)
 	})
@@ -1199,7 +1199,7 @@ fun TestHttp2LoopbackLargeHeadersContinuationAndPing(t: ^testing.Test) {
 				.None => ""
 			}
 
-			H2Response.New(200, [], StringToBytes(I64ToString(bigVal.Len())), [])
+			H2Response.New(200, [], StringToBytes(bigVal.Len().ToString()), [])
 		})
 	}
 
@@ -1255,12 +1255,12 @@ fun TestHuffmanTableDecodeBoundariesAndStringHelpers(t: ^testing.Test) {
 		match HuffmanDecodeToString(encoded) {
 			.Ok(decoded) => {
 				if decoded != raw {
-					t.Fail("Huffman string roundtrip mismatch at len=" + I64ToString(len))
+					t.Fail("Huffman string roundtrip mismatch at len=" + len.ToString())
 					return
 				}
 			}
 			.Err(e) => {
-				t.Fail("Huffman string decode failed at len=" + I64ToString(len) + ": " + e.Message())
+				t.Fail("Huffman string decode failed at len=" + len.ToString() + ": " + e.Message())
 				return
 			}
 		}
@@ -1287,7 +1287,7 @@ fun TestHttp2DecodeFrameAtCursorStickyFrames(t: ^testing.Test) {
 	let stream: List[U8] = []
 	var i: I64 = 0
 	for i < 40 {
-		let payload = StringToBytes("fragment-" + I64ToString(i))
+		let payload = StringToBytes("fragment-" + i.ToString())
 		let frame = H2Frame{
 			frameType: .Data
 			flags: 0u8
@@ -1315,7 +1315,7 @@ fun TestHttp2DecodeFrameAtCursorStickyFrames(t: ^testing.Test) {
 		match DecodeH2FrameAt(stream, cursor, H2_DEFAULT_MAX_FRAME_SIZE) {
 			.Ok(pair) => {
 				t.Equal(pair.0.streamId, (count + 1) as U32)
-				t.Equal(BytesToString(pair.0.payload), "fragment-" + I64ToString(count))
+				t.Equal(BytesToString(pair.0.payload), "fragment-" + count.ToString())
 				cursor = pair.1
 				count += 1
 			}
@@ -1335,18 +1335,18 @@ fun TestHpackDynamicTableHeadOffsetCompaction(t: ^testing.Test) {
 	var dec = HpackDecoder.WithMaxTableSize(256)
 	var round: I64 = 0
 	for round < 160 {
-		let val = I64ToString(round)
-		let hdrs: List[HpackHeader] = [HpackHeader.New("x-round", val), HpackHeader.New("x-key-" + I64ToString(round % 7), "value-" + val), HpackHeader.New("x-shared", "same-value")]
+		let val = round.ToString()
+		let hdrs: List[HpackHeader] = [HpackHeader.New("x-round", val), HpackHeader.New("x-key-" + (round % 7).ToString(), "value-" + val), HpackHeader.New("x-shared", "same-value")]
 		let block = enc.Encode(hdrs)
 		match dec.Decode(block) {
 			.Ok(got) => {
 				t.Equal(got.Len(), 3)
 				AssertHeader(t, got[0], "x-round", val)
-				AssertHeader(t, got[1], "x-key-" + I64ToString(round % 7), "value-" + val)
+				AssertHeader(t, got[1], "x-key-" + (round % 7).ToString(), "value-" + val)
 				AssertHeader(t, got[2], "x-shared", "same-value")
 			}
 			.Err(e) => {
-				t.Fail("round " + I64ToString(round) + " decode failed: " + e.Message())
+				t.Fail("round " + round.ToString() + " decode failed: " + e.Message())
 				return
 			}
 		}
@@ -1434,7 +1434,7 @@ fun TestHttp2ContinuationFrameLimitAndHeaderBlockBound(t: ^testing.Test) {
 		match asmb.Feed(H2Frame.Continuation(3u32, [0x82u8], false)) {
 			.Ok(.None) => {}
 			_ => {
-				t.Fail("unexpected reject before limit at " + I64ToString(j))
+				t.Fail("unexpected reject before limit at " + j.ToString())
 				return
 			}
 		}
@@ -1578,7 +1578,7 @@ fun TestHttp2PendingEventQueueCompaction(t: ^testing.Test) {
 				t.Equal(payload[0] as I64, i as I64)
 			}
 			_ => {
-				t.Fail("unexpected queued event at " + I64ToString(i))
+				t.Fail("unexpected queued event at " + i.ToString())
 				client.conn.Close()
 				serverTask.Join()
 				return

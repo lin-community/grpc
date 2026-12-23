@@ -268,7 +268,7 @@ def Transport: io.Writer {
 /// as an error and the connection is closed; there is never a silent fallback to plaintext.
 pub fun ConnectTransport(config: TransportConfig) -> Transport ! io.IoError {
 	if config.port <= 0 || config.port > 65535 {
-		return .Err(io.IoError.New(.InvalidInput, "transport: invalid port " + I64ToString(config.port)))
+		return .Err(io.IoError.New(.InvalidInput, "transport: invalid port " + config.port.ToString()))
 	}
 	let addrs = match net.Resolve(config.host) {
 		.Ok(list) => list
@@ -306,7 +306,7 @@ pub fun ConnectTransport(config: TransportConfig) -> Transport ! io.IoError {
 	}
 	let tcp = match tcpOpt {
 		.Some(s) => s
-		.None => return .Err(io.IoError.New(.Other, "transport: failed to connect to " + config.host + ":" + I64ToString(config.port) + ": " + lastErr))
+		.None => return .Err(io.IoError.New(.Other, "transport: failed to connect to " + config.host + ":" + config.port.ToString() + ": " + lastErr))
 	}
 	var tcpMut = tcp
 	if config.readTimeoutMs > 0 {

@@ -494,18 +494,18 @@ const MAX_TIMEOUT_DIGITS_VAL: I64 = 99999999
 /// (`<1..8 digits><H|M|S|m|u|n>`).
 pub fun FormatGrpcTimeoutNs(nanos: I64) -> String {
 	if nanos <= 0 { return "0n" }
-	if nanos <= MAX_TIMEOUT_DIGITS_VAL { return I64ToString(nanos) + "n" }
+	if nanos <= MAX_TIMEOUT_DIGITS_VAL { return nanos.ToString() + "n" }
 	let micros = (nanos + NS_PER_MICRO - 1) / NS_PER_MICRO
-	if micros <= MAX_TIMEOUT_DIGITS_VAL { return I64ToString(micros) + "u" }
+	if micros <= MAX_TIMEOUT_DIGITS_VAL { return micros.ToString() + "u" }
 	let millis = (nanos + NS_PER_MILLI - 1) / NS_PER_MILLI
-	if millis <= MAX_TIMEOUT_DIGITS_VAL { return I64ToString(millis) + "m" }
+	if millis <= MAX_TIMEOUT_DIGITS_VAL { return millis.ToString() + "m" }
 	let secs = (nanos + NS_PER_SEC - 1) / NS_PER_SEC
-	if secs <= MAX_TIMEOUT_DIGITS_VAL { return I64ToString(secs) + "S" }
+	if secs <= MAX_TIMEOUT_DIGITS_VAL { return secs.ToString() + "S" }
 	let mins = (nanos + NS_PER_MIN - 1) / NS_PER_MIN
-	if mins <= MAX_TIMEOUT_DIGITS_VAL { return I64ToString(mins) + "M" }
+	if mins <= MAX_TIMEOUT_DIGITS_VAL { return mins.ToString() + "M" }
 	let hours = (nanos + NS_PER_HOUR - 1) / NS_PER_HOUR
 	let clamped = if hours > MAX_TIMEOUT_DIGITS_VAL { MAX_TIMEOUT_DIGITS_VAL } else { hours }
-	I64ToString(clamped) + "H"
+	clamped.ToString() + "H"
 }
 
 /// Parses a gRPC `grpc-timeout` header value (`H`/`M`/`S`/`m`/`u`/`n`) into nanoseconds.
@@ -596,12 +596,12 @@ pub fun DecodeGrpcFrameAt(data: List[U8], offset: I64, maxMessageSize: I64) -> s
 	}
 	let flag = data[offset]
 	if flag != 0u8 && flag != 1u8 {
-		return .Err(GrpcError.Internal("invalid gRPC compressed flag: " + I64ToString(flag as I64)))
+		return .Err(GrpcError.Internal("invalid gRPC compressed flag: " + (flag as I64).ToString()))
 	}
 	let msgLen = ReadU32BE(data, offset + 1) as I64
 	let limit = if maxMessageSize > 0 { maxMessageSize } else { GRPC_DEFAULT_MAX_MESSAGE_SIZE }
 	if msgLen > limit {
-		return .Err(GrpcError.ResourceExhausted("gRPC message size " + I64ToString(msgLen) + " exceeds limit " + I64ToString(limit)))
+		return .Err(GrpcError.ResourceExhausted("gRPC message size " + msgLen.ToString() + " exceeds limit " + limit.ToString()))
 	}
 	let bodyStart = offset + GRPC_FRAME_HEADER_LEN
 	let bodyEnd = bodyStart + msgLen
@@ -778,7 +778,7 @@ pub fun BuildGrpcRequestExtraHeaders(metadata: Metadata, timeoutNs: I64) -> List
 /// Converts a `GrpcResponse` into an HTTP/2 `H2Response` with proper gRPC headers, length-prefixed DATA,
 /// and trailing `HEADERS` (or Trailers-Only for immediate errors without body/headers).
 pub fun GrpcResponseToH2(resp: GrpcResponse) -> H2Response {
-	let statusStr = I64ToString(resp.status.Code())
+	let statusStr = resp.status.Code().ToString()
 	let hasMessages = resp.messages.Len() > 0 || resp.payload.Len() > 0
 	let isTrailersOnly = !resp.status.IsOk() && !hasMessages && resp.headers.IsEmpty()
 
@@ -837,7 +837,7 @@ pub fun ParseGrpcResponseFromH2(h2Resp: H2Response, maxMessageSize: I64) -> Grpc
 		}
 	} else if h2Resp.status != 200 {
 		status = GrpcStatus.FromHttpStatus(h2Resp.status)
-		return .Err(GrpcError.WithTrailers(status, "HTTP status " + I64ToString(h2Resp.status), respTrailers))
+		return .Err(GrpcError.WithTrailers(status, "HTTP status " + h2Resp.status.ToString(), respTrailers))
 	} else {
 		return .Err(GrpcError.Internal("missing grpc-status trailer in HTTP 200 gRPC response"))
 	}

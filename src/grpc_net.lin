@@ -253,7 +253,7 @@ def GrpcClient {
 					}
 				}
 				.None => {
-					return .Err(GrpcError.Internal("missing multiplexed response for stream " + I64ToString(sid as I64)))
+					return .Err(GrpcError.Internal("missing multiplexed response for stream " + (sid as I64).ToString()))
 				}
 			}
 			j += 1

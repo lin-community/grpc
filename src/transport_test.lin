@@ -312,7 +312,7 @@ fun TestHttp2TlsLoopbackAlpnFlowControlAndCompaction(t: ^testing.Test) {
 	}
 	var reqCount: I64 = 0
 	for reqCount < 80 {
-		match client.Request("GET", "/tls/compact/" + I64ToString(reqCount), [], []) {
+		match client.Request("GET", "/tls/compact/" + reqCount.ToString(), [], []) {
 			.Ok(resp) => t.Equal(resp.status, 200)
 			.Err(e) => {
 				t.Fail("TLS sequential request failed: " + e.Message())

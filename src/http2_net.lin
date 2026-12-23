@@ -70,7 +70,7 @@ def H2ServerOptions {
 
 fun ResolveSocketAddr(host: String, port: I64) -> net.SocketAddr ! H2Error {
 	if port < 0 || port > 65535 {
-		return .Err(.IoError("invalid port: " + I64ToString(port)))
+		return .Err(.IoError("invalid port: " + port.ToString()))
 	}
 	if let .Some(addr) = net.SocketAddr.FromHostPort(host, port as U16) {
 		return .Ok(addr)
@@ -269,7 +269,7 @@ def H2Conn {
 		_ = try self.EnsureReadBytes(H2_FRAME_HEADER_LEN)
 		let payloadLen = ReadU24BE(self.readBuf, self.readPos)
 		if payloadLen > self.localSettings.maxFrameSize {
-			return .Err(.FrameSizeError("peer frame payload " + I64ToString(payloadLen) + " exceeds local max " + I64ToString(self.localSettings.maxFrameSize)))
+			return .Err(.FrameSizeError("peer frame payload " + payloadLen.ToString() + " exceeds local max " + self.localSettings.maxFrameSize.ToString()))
 		}
 		let totalLen = H2_FRAME_HEADER_LEN + payloadLen
 		_ = try self.EnsureReadBytes(totalLen)
@@ -379,7 +379,7 @@ def H2Conn {
 
 	pub fun SendResponse(var self, streamId: U32, resp: H2Response) -> Unit ! H2Error {
 		let initHeaders: List[HpackHeader] = List[HpackHeader].WithCapacity(1 + resp.headers.Len())
-		initHeaders.Push(HpackHeader.New(":status", I64ToString(resp.status)))
+		initHeaders.Push(HpackHeader.New(":status", resp.status.ToString()))
 		initHeaders.AppendAll(resp.headers)
 		let hasBody = resp.body.Len() > 0
 		let hasTrailers = resp.trailers.Len() > 0
@@ -649,7 +649,7 @@ def H2Client {
 				return .Err(e)
 			}
 		}
-		let authority = opts.host + ":" + I64ToString(opts.port)
+		let authority = opts.host + ":" + opts.port.ToString()
 		let scheme = if opts.tlsEnabled { "https" } else { "http" }
 		.Ok(H2Client{
 			conn: conn
@@ -787,7 +787,7 @@ def H2Client {
 		let resMap = try self.CollectResponses([sid])
 		match resMap.Get(sid) {
 			.Some(resp) => .Ok(resp)
-			.None => .Err(.ProtocolError("missing response for stream " + I64ToString(sid as I64)))
+			.None => .Err(.ProtocolError("missing response for stream " + (sid as I64).ToString()))
 		}
 	}
 

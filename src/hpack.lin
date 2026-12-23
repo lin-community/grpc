@@ -54,13 +54,13 @@ def HpackError {
 	pub fun Message(self) -> String {
 		match self {
 			.UnexpectedEof => "hpack: unexpected end of input"
-			.InvalidIndex(idx) => "hpack: invalid table index " + I64ToString(idx)
+			.InvalidIndex(idx) => "hpack: invalid table index " + idx.ToString()
 			.IntegerOverflow => "hpack: prefix integer overflow"
-			.InvalidPrefix(bits) => "hpack: invalid integer prefix width " + I64ToString(bits)
+			.InvalidPrefix(bits) => "hpack: invalid integer prefix width " + bits.ToString()
 			.InvalidHuffmanPadding => "hpack: invalid Huffman padding"
 			.InvalidHuffmanEos => "hpack: unexpected EOS symbol in Huffman stream"
 			.TableSizeUpdateNotAllowed => "hpack: dynamic table size update only allowed at start of header block"
-			.TableSizeExceedsLimit(got, limit) => "hpack: dynamic table size update " + I64ToString(got) + " exceeds limit " + I64ToString(limit)
+			.TableSizeExceedsLimit(got, limit) => "hpack: dynamic table size update " + got.ToString() + " exceeds limit " + limit.ToString()
 		}
 	}
 }
