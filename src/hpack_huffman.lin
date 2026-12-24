@@ -1,0 +1,489 @@
+import core.atomic
+
+/// Returns the shared Huffman codec singleton, initializing its tables on first use.
+fun GetHuffmanCodec() -> HuffmanCodec {
+	// SAFETY: accessed exclusively while holding hpackHuffmanLock; immutable once published.
+	unsafe {
+		if hpackHuffmanLock.CompareExchange(false, true) {
+			let cur = hpackHuffmanCache
+			if let .Some(c) = cur {
+				hpackHuffmanLock.Store(false)
+				return c
+			}
+			let built = HuffmanCodec.New()
+			hpackHuffmanCache = .Some(built)
+			hpackHuffmanLock.Store(false)
+			return built
+		}
+	}
+	// Lock contended: build an independent codec for this caller rather than spinning on a
+	// cooperative lock held by another coroutine.
+	HuffmanCodec.New()
+}
+
+/// Encodes raw bytes using the RFC 7541 Appendix B canonical Huffman table.
+pub fun HuffmanEncode(data: List[U8]) -> List[U8] {
+	GetHuffmanCodec().EncodeBytes(data)
+}
+
+/// Encodes a string using the RFC 7541 Appendix B canonical Huffman table.
+pub fun HuffmanEncodeString(s: String) -> List[U8] {
+	let codec = GetHuffmanCodec()
+	let out: List[U8] = List[U8].WithCapacity(codec.EncodedStringLen(s))
+	codec.EncodeStringBytesInto(out, s)
+	out
+}
+
+/// Decodes RFC 7541 Appendix B Huffman-encoded bytes with strict EOS and padding validation.
+pub fun HuffmanDecode(data: List[U8]) -> List[U8] ! HpackError {
+	GetHuffmanCodec().DecodeRange(data, 0, data.Len())
+}
+
+/// Decodes RFC 7541 Appendix B Huffman-encoded bytes into a `String`.
+pub fun HuffmanDecodeToString(data: List[U8]) -> String ! HpackError {
+	let raw = try HuffmanDecode(data)
+	.Ok(BytesToString(raw))
+}
+
+// ============================================================================
+// RFC 7541 §4: Dynamic FIFO Table
+// ============================================================================
+
+struct DynamicTable {
+	// Oldest live entry at `head`; newest entry at `entries.Len() - 1`.
+	// Evictions advance `head`, and dead prefixes are compacted at a doubling threshold
+	// so repeated FIFO deletions stay amortized O(1) instead of shifting the whole list.
+	entries: List[HpackHeader]
+	head: I64
+	size: I64
+	maxSize: I64
+}
+
+def DynamicTable {
+	fun New(maxSize: I64) -> DynamicTable {
+		DynamicTable{
+			entries: []
+			head: 0
+			size: 0
+			maxSize: if maxSize >= 0 { maxSize } else { 0 }
+		}
+	}
+
+	fun Len(self) -> I64 {
+		self.entries.Len() - self.head
+	}
+
+	fun Size(self) -> I64 {
+		self.size
+	}
+
+	fun MaxSize(self) -> I64 {
+		self.maxSize
+	}
+
+	/// Retrieves a 1-based dynamic table entry (`1` is newest).
+
+	fun Get(self, dynIndex: I64) -> ?HpackHeader {
+		let n = self.entries.Len() - self.head
+		if dynIndex < 1 || dynIndex > n { return .None }
+		.Some(self.entries[self.entries.Len() - dynIndex])
+	}
+
+	/// Returns a copy of entries ordered newest-first (RFC 7541 index order `[1], [2], ...`).
+
+	fun EntriesNewestFirst(self) -> List[HpackHeader] {
+		let out: List[HpackHeader] = List[HpackHeader].WithCapacity(self.Len())
+		var i = self.entries.Len() - 1
+		for i >= self.head {
+			out.Push(self.entries[i])
+			i -= 1
+		}
+		out
+	}
+
+	fun EvictToFit(var self, targetMax: I64) {
+		let total = self.entries.Len()
+		for self.head < total && self.size > targetMax {
+			self.size -= self.entries[self.head].EntrySize()
+			self.head += 1
+		}
+		if self.head >= total {
+			self.entries.Clear()
+			self.head = 0
+			return
+		}
+		if self.head >= 64 && self.head * 2 >= total {
+			let kept: List[HpackHeader] = List[HpackHeader].WithCapacity(total - self.head)
+			kept.AppendSlice(self.entries[self.head..total])
+			self.entries = kept
+			self.head = 0
+		}
+	}
+
+	fun SetMaxSize(var self, newMax: I64) {
+		let clamped = if newMax >= 0 { newMax } else { 0 }
+		self.maxSize = clamped
+		self.EvictToFit(clamped)
+	}
+
+	/// Inserts a new entry at the logical front (newest position) per RFC 7541 §4.4.
+
+	fun Insert(var self, header: HpackHeader) {
+		let entrySize = header.EntrySize()
+		if entrySize > self.maxSize {
+			self.entries.Clear()
+			self.head = 0
+			self.size = 0
+			return
+		}
+		self.EvictToFit(self.maxSize - entrySize)
+		self.entries.Push(header)
+		self.size += entrySize
+	}
+
+	/// Searches the dynamic table newest-first, returning `(hpackIndex, exactMatch)`.
+	/// `hpackIndex` includes the static table offset (`61 + dynIndex`), or `0` if not found.
+
+	fun Search(self, name: String, value: String) -> struct(I64, Bool) {
+		let n = self.entries.Len() - self.head
+		var nameIdx: I64 = 0
+		var dynIdx: I64 = 1
+		for dynIdx <= n {
+			let h = self.entries[self.entries.Len() - dynIdx]
+			if h.name == name {
+				if h.value == value { return .(HPACK_STATIC_TABLE_LEN + dynIdx, true) }
+				if nameIdx == 0 {
+					nameIdx = HPACK_STATIC_TABLE_LEN + dynIdx
+				}
+			}
+			dynIdx += 1
+		}
+		.(nameIdx, false)
+	}
+}
+
+// ============================================================================
+// RFC 7541 HPACK Encoder
+// ============================================================================
+
+/// Stateful RFC 7541 HPACK header block encoder.
+pub struct HpackEncoder {
+	table: DynamicTable
+	huffman: HuffmanCodec
+	useHuffman: Bool
+	pendingSizeUpdate: Bool
+	pendingMinSize: I64
+	pendingFinalSize: I64
+}
+
+def HpackEncoder {
+	/// Creates a new `HpackEncoder` with default 4096-byte dynamic table and Huffman compression enabled.
+	pub fun New() -> HpackEncoder {
+		HpackEncoder.WithMaxTableSize(HPACK_DEFAULT_MAX_TABLE_SIZE)
+	}
+
+	/// Creates a new `HpackEncoder` with a custom dynamic table max size.
+
+	pub fun WithMaxTableSize(maxSize: I64) -> HpackEncoder {
+		let clamped = if maxSize >= 0 { maxSize } else { 0 }
+		HpackEncoder{
+			table: DynamicTable.New(clamped)
+			huffman: GetHuffmanCodec()
+			useHuffman: true
+			pendingSizeUpdate: false
+			pendingMinSize: clamped
+			pendingFinalSize: clamped
+		}
+	}
+
+	/// Enables or disables Huffman string literal compression on subsequent encodes.
+
+	pub fun SetUseHuffman(var self, enabled: Bool) {
+		self.useHuffman = enabled
+	}
+
+	/// Updates the encoder's maximum dynamic table size and schedules RFC 7541 §4.2 size update signaling.
+
+	pub fun SetMaxTableSize(var self, newMax: I64) {
+		let clamped = if newMax >= 0 { newMax } else { 0 }
+		self.table.SetMaxSize(clamped)
+		if !self.pendingSizeUpdate {
+			self.pendingSizeUpdate = true
+			self.pendingMinSize = clamped
+			self.pendingFinalSize = clamped
+		} else {
+			if clamped < self.pendingMinSize {
+				self.pendingMinSize = clamped
+			}
+			self.pendingFinalSize = clamped
+		}
+	}
+
+	/// Returns the number of entries currently stored in the encoder's dynamic table.
+
+	pub fun DynamicTableLen(self) -> I64 {
+		self.table.Len()
+	}
+
+	/// Returns the current size in octets of the encoder's dynamic table.
+
+	pub fun DynamicTableSize(self) -> I64 {
+		self.table.Size()
+	}
+
+	/// Returns the encoder's dynamic table entries in RFC 7541 order (newest first).
+
+	pub fun DynamicTableEntries(self) -> List[HpackHeader] {
+		self.table.EntriesNewestFirst()
+	}
+
+	fun FlushPendingSizeUpdates(var self, buf: List[U8]) {
+		if !self.pendingSizeUpdate { return }
+		if self.pendingMinSize < self.pendingFinalSize {
+			EncodePrefixInt(buf, 5, 0x20u8, self.pendingMinSize)
+		}
+		EncodePrefixInt(buf, 5, 0x20u8, self.pendingFinalSize)
+		self.pendingSizeUpdate = false
+	}
+
+	fun EncodeStringLiteral(self, buf: List[U8], s: String, allowHuffman: Bool) {
+		if allowHuffman {
+			let huffLen = self.huffman.EncodedStringLen(s)
+			if huffLen <= s.Len() {
+				EncodePrefixInt(buf, 7, 0x80u8, huffLen)
+				self.huffman.EncodeStringBytesInto(buf, s)
+				return
+			}
+		}
+		EncodePrefixInt(buf, 7, 0x00u8, s.Len())
+		AppendStringBytes(buf, s)
+	}
+
+	fun LookupTable(self, name: String, value: String) -> struct(I64, Bool) {
+		let st = StaticTableSearch(name, value)
+		if st.1 { return st }
+		let dt = self.table.Search(name, value)
+		if dt.1 { return dt }
+		if st.0 > 0 { return st }
+		dt
+	}
+
+	/// Emits a literal header field representation sharing the common prefix/name/value encoding path.
+
+	fun EmitLiteralHeader(self, buf: List[U8], name: String, value: String, idx: I64, prefixBits: I64, firstMask: U8, huffman: Bool) {
+		EncodePrefixInt(buf, prefixBits, firstMask, idx)
+		if idx == 0 {
+			self.EncodeStringLiteral(buf, name, huffman)
+		}
+		self.EncodeStringLiteral(buf, value, huffman)
+	}
+
+	/// Appends a single encoded header representation to `buf` using explicit indexing and Huffman settings.
+
+	pub fun EncodeHeaderInto(var self, buf: List[U8], name: String, value: String, indexing: HpackIndexing, huffman: Bool) {
+		self.FlushPendingSizeUpdates(buf)
+		let matchRes = self.LookupTable(name, value)
+		let idx = matchRes.0
+		let exact = matchRes.1
+		match indexing {
+			.Incremental => {
+				if exact {
+					EncodePrefixInt(buf, 7, 0x80u8, idx)
+					return
+				}
+				self.EmitLiteralHeader(buf, name, value, idx, 6, 0x40u8, huffman)
+				self.table.Insert(HpackHeader.New(name, value))
+			}
+			.WithoutIndexing => {
+				if exact {
+					EncodePrefixInt(buf, 7, 0x80u8, idx)
+					return
+				}
+				self.EmitLiteralHeader(buf, name, value, idx, 4, 0x00u8, huffman)
+			}
+			.NeverIndexed => {
+				self.EmitLiteralHeader(buf, name, value, idx, 4, 0x10u8, huffman)
+			}
+		}
+	}
+
+	/// Encodes a list of headers into an HPACK header block using the encoder's default settings.
+
+	pub fun Encode(var self, headers: List[HpackHeader]) -> List[U8] {
+		self.EncodeWithOptions(headers, self.useHuffman, true)
+	}
+
+	/// Encodes a list of headers into an HPACK header block with explicit Huffman and indexing controls.
+
+	pub fun EncodeWithOptions(var self, headers: List[HpackHeader], huffman: Bool, incremental: Bool) -> List[U8] {
+		var estimated: I64 = 16
+		var k: I64 = 0
+		for k < headers.Len() {
+			estimated += headers[k].name.Len() + headers[k].value.Len() + 4
+			k += 1
+		}
+		let buf: List[U8] = List[U8].WithCapacity(estimated)
+		self.FlushPendingSizeUpdates(buf)
+		let mode: HpackIndexing = if incremental { .Incremental } else { .WithoutIndexing }
+		var i: I64 = 0
+		for i < headers.Len() {
+			let h = headers[i]
+			self.EncodeHeaderInto(buf, h.name, h.value, mode, huffman)
+			i += 1
+		}
+		buf
+	}
+}
+
+// ============================================================================
+// RFC 7541 HPACK Decoder
+// ============================================================================
+
+/// Stateful RFC 7541 HPACK header block decoder.
+pub struct HpackDecoder {
+	table: DynamicTable
+	huffman: HuffmanCodec
+	protocolMaxTableSize: I64
+}
+
+def HpackDecoder {
+	/// Creates a new `HpackDecoder` with default 4096-byte dynamic table limit.
+	pub fun New() -> HpackDecoder {
+		HpackDecoder.WithMaxTableSize(HPACK_DEFAULT_MAX_TABLE_SIZE)
+	}
+
+	/// Creates a new `HpackDecoder` with an explicit protocol `SETTINGS_HEADER_TABLE_SIZE` limit.
+
+	pub fun WithMaxTableSize(maxSize: I64) -> HpackDecoder {
+		let clamped = if maxSize >= 0 { maxSize } else { 0 }
+		HpackDecoder{
+			table: DynamicTable.New(clamped)
+			huffman: GetHuffmanCodec()
+			protocolMaxTableSize: clamped
+		}
+	}
+
+	/// Updates the protocol-level maximum allowed dynamic table size (RFC 7541 §6.3).
+
+	pub fun SetProtocolMaxTableSize(var self, limit: I64) {
+		let clamped = if limit >= 0 { limit } else { 0 }
+		self.protocolMaxTableSize = clamped
+		if self.table.MaxSize() > clamped {
+			self.table.SetMaxSize(clamped)
+		}
+	}
+
+	/// Returns the number of entries currently stored in the decoder's dynamic table.
+
+	pub fun DynamicTableLen(self) -> I64 {
+		self.table.Len()
+	}
+
+	/// Returns the current size in octets of the decoder's dynamic table.
+
+	pub fun DynamicTableSize(self) -> I64 {
+		self.table.Size()
+	}
+
+	/// Returns the decoder's dynamic table entries in RFC 7541 order (newest first).
+
+	pub fun DynamicTableEntries(self) -> List[HpackHeader] {
+		self.table.EntriesNewestFirst()
+	}
+
+	fun GetIndexed(self, index: I64) -> HpackHeader ! HpackError {
+		if index <= 0 { return .Err(.InvalidIndex(index)) }
+		if index <= HPACK_STATIC_TABLE_LEN {
+			if let .Some(h) = StaticTableGet(index) {
+				return .Ok(h)
+			}
+			return .Err(.InvalidIndex(index))
+		}
+		let dynIdx = index - HPACK_STATIC_TABLE_LEN
+		match self.table.Get(dynIdx) {
+			.Some(h) => .Ok(h)
+			.None => .Err(.InvalidIndex(index))
+		}
+	}
+
+	fun DecodeStringLiteral(self, data: List[U8], pos: I64) -> struct(String, I64) ! HpackError {
+		if pos >= data.Len() { return .Err(.UnexpectedEof) }
+		let isHuffman = data[pos] & 0x80u8 != 0u8
+		let lenRes = try DecodePrefixInt(data, pos, 7)
+		let strLen = lenRes.0
+		let start = lenRes.1
+		if strLen < 0 || start + strLen > data.Len() { return .Err(.UnexpectedEof) }
+		let end = start + strLen
+		if isHuffman {
+			let decoded = try self.huffman.DecodeRange(data, start, end)
+			return .Ok(.(BytesToString(decoded), end))
+		}
+		.Ok(.(BytesRangeToString(data, start, end), end))
+	}
+
+	/// Decodes a complete HPACK header block into its ordered list of `HpackHeader`s.
+
+	pub fun Decode(var self, block: List[U8]) -> List[HpackHeader] ! HpackError {
+		let out: List[HpackHeader] = List[HpackHeader].WithCapacity(8)
+		var pos: I64 = 0
+		var allowTableSizeUpdate = true
+		for pos < block.Len() {
+			let first = block[pos]
+			if first & 0x80u8 != 0u8 {
+				// §6.1 Indexed Header Field Representation (1xxxxxxx)
+				allowTableSizeUpdate = false
+				let idxRes = try DecodePrefixInt(block, pos, 7)
+				let h = try self.GetIndexed(idxRes.0)
+				out.Push(h)
+				pos = idxRes.1
+			} else if first & 0xC0u8 == 0x40u8 {
+				// §6.2.1 Literal Header Field with Incremental Indexing (01xxxxxx)
+				allowTableSizeUpdate = false
+				let idxRes = try DecodePrefixInt(block, pos, 6)
+				var cur = idxRes.1
+				let name = if idxRes.0 == 0 {
+					let ns = try self.DecodeStringLiteral(block, cur)
+					cur = ns.1
+					ns.0
+				} else {
+					let existing = try self.GetIndexed(idxRes.0)
+					existing.name
+				}
+				let vs = try self.DecodeStringLiteral(block, cur)
+				cur = vs.1
+				let header = HpackHeader.New(name, vs.0)
+				self.table.Insert(header)
+				out.Push(header)
+				pos = cur
+			} else if first & 0xE0u8 == 0x20u8 {
+				// §6.3 Dynamic Table Size Update (001xxxxx)
+				if !allowTableSizeUpdate { return .Err(.TableSizeUpdateNotAllowed) }
+				let sizeRes = try DecodePrefixInt(block, pos, 5)
+				let newSize = sizeRes.0
+				if newSize > self.protocolMaxTableSize {
+					return .Err(.TableSizeExceedsLimit(newSize, self.protocolMaxTableSize))
+				}
+				self.table.SetMaxSize(newSize)
+				pos = sizeRes.1
+			} else {
+				// §6.2.2 Without Indexing (0000xxxx) or §6.2.3 Never Indexed (0001xxxx)
+				allowTableSizeUpdate = false
+				let idxRes = try DecodePrefixInt(block, pos, 4)
+				var cur = idxRes.1
+				let name = if idxRes.0 == 0 {
+					let ns = try self.DecodeStringLiteral(block, cur)
+					cur = ns.1
+					ns.0
+				} else {
+					let existing = try self.GetIndexed(idxRes.0)
+					existing.name
+				}
+				let vs = try self.DecodeStringLiteral(block, cur)
+				cur = vs.1
+				out.Push(HpackHeader.New(name, vs.0))
+				pos = cur
+			}
+		}
+		.Ok(out)
+	}
+}

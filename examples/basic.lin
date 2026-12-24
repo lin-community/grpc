@@ -1,0 +1,7 @@
+import grpc
+
+pub fun Main() -> I64 {
+	let err = grpc.GrpcError.New(.InvalidArgument, "missing field")
+	Println("grpc=" + err.ToString())
+	0
+}

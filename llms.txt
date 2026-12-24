@@ -1,0 +1,307 @@
+# Lin Programming Language — LLM Reference (lin 0.21.0)
+
+> Auto-generated directly from the compiler's embedded prelude SSOT and source ASTs (`lin doc --format llms`).
+
+## Syntax & Anti-Hallucination Quick Reference
+- **Declarations**: `fun Name(a: I64, b: String) -> I64 { ... }`, `let x = 1` (immutable), `var y = 2` (mutable), `const N = 10`. Visibility: `pub`, `internal`, or private by default. No `fn`, `mut`, `:=`, or mandatory semicolons.
+- **Methods & Traits**: `def Point { pub fun Len(self) -> F64 { ... }; pub fun Move(var self, dx: F64) { ... } }` and `def Point: ToString { ... }` (use `def`, NOT `impl`).
+- **Types & Generics**: `I8/I16/I32/I64/I128/ISize`, `U8/U16/U32/U64/U128/USize`, `F16/F32/F64`, `Bool`, `Char`, `String`, `Unit` (`F16`/`I128`/`U128` are non-FFI-safe across `@Extern`/`@Export`). Generics use brackets: `List[T]`, `Map[K, V]`, `Set[T]`, `?T` (`Option[T]`), `T ! E` (`Result[T, E]`), `^T` (heap ref), `*T` (unsafe raw ptr).
+- **Literals & Strings**: list `[1, 2]`, map `["k": 1]`, empty map `[:]`, struct `Point{ x: 1; y: 2 }` (separate inline fields with `;` or newlines, NOT `,`), byte literal `b'a'`, string interpolation `"hi ${name}"`, multiline indent-stripped `"""..."""` (content begins on next line), and raw strings `#"no "escape""#` / `#"""..."""#`.
+- **Control Flow**: `if cond { ... } else { ... }`, `if let .Some(v) = opt { ... }`, `for x in xs { ... }`, `for cond { ... }` (NO `while` keyword), `match v { .Ok(x) => x; .Err(e) => ... }`, `defer { ... }`.
+- **Error Handling**: `Result[T, E]` is written `T ! E` with `.Ok(v)` / `.Err(e)`. Propagate errors with prefix `try expr` (NOT postfix `?`). Coalesce `?T` with `opt ?? fallback`.
+- **Concurrency**: `let tk = spawn { ... }; tk.Join()`, `Channel[T].New(cap)` (`ch <- v`, `<-ch`), `Mutex[T].New(init)` (`.With[R]((st) => ...)` / `.Get()` / `.Set(v)`).
+- **Attributes & Testing**: `@Test fun TestFoo(t: ^testing.Test)`, `@Bench fun BenchFoo(b: ^testing.Bench)`, `@Derive(.Ord, .ToString)`, `@When(BuildTarget.OS == .Windows)`, `@file:When(...)`, `@Embed("file")`, `@Extern("sym", abi: "c")`.
+- **Machine-Readable CLI**: `lin check --format json`, `lin build --format json`, `lin test --format json`, `lin inspect --format json`, `lin targets --format json`, `lin doc --format llms`, `lin mcp`.
+
+## Module `src` [Requires: `HAS_NET`]
+Pure-Lin gRPC over HTTP/2 wire protocol: 5-byte length-prefixed framing, 17 canonical status codes,
+- `pub const GRPC_CONTENT_TYPE: String` — Canonical gRPC HTTP/2 `content-type` header value.
+- `pub const GRPC_DEFAULT_MAX_MESSAGE_SIZE: I64` — Default maximum gRPC message payload size (4 MiB).
+- `pub const GRPC_FRAME_HEADER_LEN: I64` — Fixed 5-byte gRPC Length-Prefixed-Message frame header size (`1-byte flag + 4-byte BE length`).
+- `pub enum GrpcStatus { Ok Cancelled Unknown InvalidArgument DeadlineExceeded NotFound AlreadyExists PermissionDenied ResourceExhausted FailedPrecondition Aborted OutOfRange Unimplemented Internal Unavailable DataLoss Unauthenticated }` — All 17 canonical gRPC status codes defined by the gRPC specification.
+- `pub fun GrpcStatus.FromCode(code: I64) -> GrpcStatus` — Converts an integer wire status code (`0..16`) into a `GrpcStatus` (unknown codes map to `.Unknown`).
+- `pub fun GrpcStatus.FromHttpStatus(httpStatus: I64) -> GrpcStatus` — Maps a non-200 HTTP status code to a gRPC status code per the gRPC over HTTP/2 specification.
+- `pub fun GrpcStatus.Code(self) -> I64` — Returns the canonical numeric code (`0..16`) for this status.
+- `pub fun GrpcStatus.Name(self) -> String` — Returns the canonical uppercase status name (e.g. `"OK"`, `"NOT_FOUND"`, `"UNAUTHENTICATED"`).
+- `pub fun GrpcStatus.IsOk(self) -> Bool` — Returns `true` if this status is `GrpcStatus.Ok`.
+- `pub fun GrpcStatus.ToString(self) -> String`
+- `pub struct MetadataEntry { pub key: String pub value: String }` — A single gRPC metadata entry (lowercase key and wire value).
+- `pub struct Metadata { /* private fields */ }` — A single gRPC metadata entry (lowercase key and wire value).
+- `pub fun Metadata.New() -> Metadata` — Creates a new empty `Metadata` collection.
+- `pub fun Metadata.Len(self) -> I64` — Returns the total number of key-value entries stored.
+- `pub fun Metadata.IsEmpty(self) -> Bool` — Returns `true` when no entries are stored.
+- `pub fun Metadata.Entries(self) -> List[MetadataEntry]` — Returns a copy of all metadata entries in insertion order.
+- `pub fun Metadata.Append(var self, key: String, value: String)` — Appends an ASCII metadata key-value entry (key is normalized to lowercase).
+- `pub fun Metadata.Set(var self, key: String, value: String)` — Replaces all existing values for `key` with a single ASCII value.
+- `pub fun Metadata.AppendBin(var self, key: String, data: List[U8])` — Appends a binary `-bin` metadata entry, Base64-encoding `data` per the gRPC over HTTP/2 specification.
+- `pub fun Metadata.SetBin(var self, key: String, data: List[U8])` — Replaces all existing values for a `-bin` metadata key with Base64-encoded `data`.
+- `pub fun Metadata.Get(self, key: String) -> Option[String]` — Returns the first ASCII value matching `key` (case-insensitive), or `.None`.
+- `pub fun Metadata.GetAll(self, key: String) -> List[String]` — Returns all ASCII values matching `key` (case-insensitive).
+- `pub fun Metadata.GetBin(self, key: String) -> Option[List[U8]]` — Decodes and returns the first binary `-bin` metadata value matching `key`.
+- `pub fun Metadata.GetAllBin(self, key: String) -> List[List[U8]]` — Decodes and returns all binary `-bin` metadata values matching `key`.
+- `pub fun Metadata.ToHpackHeaders(self) -> List[HpackHeader]` — Converts all custom metadata entries into HPACK headers (skipping reserved HTTP/2 / gRPC headers).
+- `pub fun Metadata.FromHpackHeaders(headers: List[HpackHeader]) -> Metadata` — Extracts custom gRPC metadata entries from a list of decoded HPACK headers.
+- `pub struct GrpcError { pub status: GrpcStatus pub message: String pub trailers: Metadata }` — Structured gRPC error containing a canonical `GrpcStatus`, human-readable message, and optional trailers.
+- `pub fun GrpcError.New(status: GrpcStatus, message: String) -> GrpcError` — Creates a `GrpcError` with status and message.
+- `pub fun GrpcError.WithTrailers(status: GrpcStatus, message: String, trailers: Metadata) -> GrpcError` — Creates a `GrpcError` with status, message, and response trailers.
+- `pub fun GrpcError.InvalidArgument(msg: String) -> GrpcError` — Convenience constructor for `GrpcStatus.InvalidArgument`.
+- `pub fun GrpcError.NotFound(msg: String) -> GrpcError` — Convenience constructor for `GrpcStatus.NotFound`.
+- `pub fun GrpcError.Unimplemented(msg: String) -> GrpcError` — Convenience constructor for `GrpcStatus.Unimplemented`.
+- `pub fun GrpcError.Internal(msg: String) -> GrpcError` — Convenience constructor for `GrpcStatus.Internal`.
+- `pub fun GrpcError.Unavailable(msg: String) -> GrpcError` — Convenience constructor for `GrpcStatus.Unavailable`.
+- `pub fun GrpcError.ResourceExhausted(msg: String) -> GrpcError` — Convenience constructor for `GrpcStatus.ResourceExhausted`.
+- `pub fun GrpcError.Format(self) -> String` — Formats this error as `"grpc(<STATUS>): <message>"`.
+- `pub fun GrpcError.ToString(self) -> String`
+- `pub fun PercentEncodeGrpcMessage(s: String) -> String` — Percent-encodes a `grpc-message` string per the gRPC over HTTP/2 specification:
+- `pub fun PercentDecodeGrpcMessage(s: String) -> String` — Percent-decodes a `grpc-message` header value, passing through malformed `%` sequences permissively.
+- `pub fun FormatGrpcTimeoutNs(nanos: I64) -> String` — Formats a timeout duration in nanoseconds into a canonical gRPC `grpc-timeout` header value
+- `pub fun ParseGrpcTimeoutNs(s: String) -> Result[I64,GrpcError]` — Parses a gRPC `grpc-timeout` header value (`H`/`M`/`S`/`m`/`u`/`n`) into nanoseconds.
+- `pub struct GrpcFrame { pub compressed: Bool pub data: List[U8] }` — A single decoded gRPC Length-Prefixed-Message frame.
+- `pub fun EncodeGrpcFrame(compressed: Bool, payload: List[U8]) -> List[U8]` — Encodes a single gRPC Length-Prefixed-Message (`compressedFlag: U8` + `4-byte BE length` + `payload`).
+- `pub fun EncodeGrpcMessage(payload: List[U8]) -> List[U8]` — Encodes a single uncompressed gRPC message payload (`flag = 0`).
+- `pub fun EncodeGrpcMessages(messages: List[List[U8]]) -> List[U8]` — Encodes zero or more uncompressed gRPC messages into a concatenated Length-Prefixed-Message stream.
+- `pub fun DecodeGrpcFrameAt(data: List[U8], offset: I64, maxMessageSize: I64) -> Result[AnonPos(GrpcFrame,I64),GrpcError]` — Decodes one 5-byte length-prefixed gRPC frame starting at `data[offset]`, enforcing `maxMessageSize`.
+- `pub fun DecodeGrpcFrame(data: List[U8], maxMessageSize: I64) -> Result[AnonPos(GrpcFrame,I64),GrpcError]` — Decodes one 5-byte length-prefixed gRPC frame from the beginning of `data`.
+- `pub fun DecodeGrpcMessages(data: List[U8], maxMessageSize: I64) -> Result[List[List[U8]],GrpcError]` — Decodes all consecutive uncompressed gRPC messages from a DATA stream buffer, enforcing `maxMessageSize`.
+- `pub struct GrpcRequest { pub path: String pub payload: List[U8] pub messages: List[List[U8]] pub metadata: Metadata pub timeoutNs: I64 }` — A gRPC request delivered to server handlers or sent via batch client APIs.
+- `pub fun GrpcRequest.Unary(path: String, payload: List[U8], metadata: Metadata) -> GrpcRequest` — Creates a unary `GrpcRequest` for `path` with raw message bytes (e.g. protobuf wire bytes) and metadata.
+- `pub fun GrpcRequest.Stream(path: String, messages: List[List[U8]], metadata: Metadata) -> GrpcRequest` — Creates a client-streaming `GrpcRequest` carrying multiple raw message payloads.
+- `pub struct GrpcResponse { pub status: GrpcStatus pub message: String pub payload: List[U8] pub messages: List[List[U8]] pub headers: Metadata pub trailers: Metadata }` — A gRPC response returned by handlers and received by `GrpcClient`.
+- `pub fun GrpcResponse.Ok(payload: List[U8]) -> GrpcResponse` — Creates a successful unary `GrpcResponse` with a single payload.
+- `pub fun GrpcResponse.OkWithMetadata(payload: List[U8], headers: Metadata, trailers: Metadata) -> GrpcResponse` — Creates a successful unary `GrpcResponse` with custom response headers and trailers.
+- `pub fun GrpcResponse.OkStream(messages: List[List[U8]]) -> GrpcResponse` — Creates a successful server-streaming `GrpcResponse` carrying zero or more ordered message payloads.
+- `pub fun GrpcResponse.Error(status: GrpcStatus, message: String) -> GrpcResponse` — Creates a gRPC error response (encoded as Trailers-Only when no headers/messages are present).
+- `pub fun GrpcResponse.ErrorWithTrailers(status: GrpcStatus, message: String, trailers: Metadata) -> GrpcResponse` — Creates a gRPC error response carrying custom trailing metadata.
+- `pub fun IsGrpcContentType(ct: String) -> Bool` — Checks whether a `content-type` header value is a valid gRPC content type (`application/grpc`,
+- `pub fun BuildGrpcRequestExtraHeaders(metadata: Metadata, timeoutNs: I64) -> List[HpackHeader]` — Builds the non-pseudo HTTP/2 request headers for a gRPC call (`content-type`, `te`, optional `grpc-timeout`, metadata).
+- `pub fun GrpcResponseToH2(resp: GrpcResponse) -> H2Response` — Converts a `GrpcResponse` into an HTTP/2 `H2Response` with proper gRPC headers, length-prefixed DATA,
+- `pub fun ParseGrpcResponseFromH2(h2Resp: H2Response, maxMessageSize: I64) -> Result[GrpcResponse,GrpcError]` — Parses an HTTP/2 `H2Response` into a `GrpcResponse`, decoding `grpc-status`, `grpc-message`,
+- `pub fun ParseGrpcRequestFromH2(h2Req: H2Request, maxMessageSize: I64) -> Result[GrpcRequest,GrpcError]` — Converts an incoming HTTP/2 `H2Request` into a decoded `GrpcRequest` (validating POST and `application/grpc`).
+- `pub type GrpcHandler = Func(GrpcRequest)->GrpcResponse`
+- `pub struct GrpcClientOptions { pub host: String pub port: I64 pub maxMessageSize: I64 pub defaultTimeoutNs: I64 pub tlsEnabled: Bool pub rootCaPem: String pub serverName: String pub readTimeoutMs: I64 pub writeTimeoutMs: I64 pub connectTimeoutMs: I64 }` — Defaulted gRPC client options (plaintext `h2c` unless `tlsEnabled` is set).
+- `pub fun GrpcClientOptions.Default() -> GrpcClientOptions` — Returns conservative plaintext defaults.
+- `pub struct GrpcServerOptions { pub tlsEnabled: Bool pub certPem: String pub keyPem: String pub maxMessageSize: I64 pub readTimeoutMs: I64 pub writeTimeoutMs: I64 }` — Defaulted gRPC server options (plaintext `h2c` unless `tlsEnabled` + PEM are set).
+- `pub fun GrpcServerOptions.Default() -> GrpcServerOptions` — Returns conservative plaintext defaults.
+- `pub struct GrpcClient { pub maxMessageSize: I64 pub defaultTimeoutNs: I64 /* private fields */ }` — Defaulted gRPC client options (plaintext `h2c` unless `tlsEnabled` is set).
+- `pub fun GrpcClient.Connect(host: String, port: I64) -> Result[GrpcClient,GrpcError]` — Pure-Lin gRPC client over HTTP/2 (`h2c` or verified TLS 1.3 with ALPN `"h2"`),
+- `pub fun GrpcClient.ConnectWithOptions(opts: GrpcClientOptions) -> Result[GrpcClient,GrpcError]` — Connects to a gRPC server using full options: plaintext `h2c` by default, or verified
+- `pub fun GrpcClient.SetMaxMessageSize(var self, maxBytes: I64)` — Configures the maximum accepted response message size in bytes.
+- `pub fun GrpcClient.SetTimeoutNs(var self, timeoutNs: I64)` — Configures a default `grpc-timeout` in nanoseconds applied to outgoing calls (`0` disables).
+- `pub fun GrpcClient.Unary(var self, path: String, reqBytes: List[U8], metadata: Metadata) -> Result[GrpcResponse,GrpcError]` — Executes a unary gRPC call on `path` with raw payload bytes and custom metadata.
+- `pub fun GrpcClient.ServerStreamFull(var self, path: String, reqBytes: List[U8], metadata: Metadata) -> Result[GrpcResponse,GrpcError]` — Executes a server-streaming gRPC call on `path`, returning the full `GrpcResponse` (including `messages`, `headers`, and `trailers`).
+- `pub fun GrpcClient.ServerStream(var self, path: String, reqBytes: List[U8], metadata: Metadata) -> Result[List[List[U8]],GrpcError]` — Executes a server-streaming gRPC call on `path`, returning all received message payloads in order.
+- `pub fun GrpcClient.ClientStream(var self, path: String, messages: List[List[U8]], metadata: Metadata) -> Result[GrpcResponse,GrpcError]` — Executes a client-streaming gRPC call on `path`, sending all `messages` as length-prefixed frames over one HTTP/2 stream.
+- `pub fun GrpcClient.UnaryBatch(var self, reqs: List[GrpcRequest]) -> Result[List[GrpcResponse],GrpcError]` — Multiplexes multiple unary gRPC requests concurrently over the same HTTP/2 TCP connection,
+- `pub fun GrpcClient.Close(var self)` — Gracefully shuts down and closes the underlying HTTP/2 connection.
+- `pub struct GrpcServer { pub maxMessageSize: I64 pub tlsEnabled: Bool /* private fields */ }` — Defaulted gRPC server options (plaintext `h2c` unless `tlsEnabled` + PEM are set).
+- `pub fun GrpcServer.Bind(host: String, port: I64) -> Result[GrpcServer,GrpcError]` — Pure-Lin gRPC server over HTTP/2 (`h2c` or verified TLS 1.3 with ALPN `"h2"`).
+- `pub fun GrpcServer.BindWithOptions(host: String, port: I64, opts: GrpcServerOptions) -> Result[GrpcServer,GrpcError]` — Binds and listens for incoming gRPC connections using full options: plaintext `h2c`
+- `pub fun GrpcServer.BindTls(host: String, port: I64, tlsConfig: tls.TlsServerConfig) -> Result[GrpcServer,GrpcError]` — Binds and listens for gRPC over TLS 1.3 using a pre-built `tls.TlsServerConfig` and mandatory ALPN `"h2"`.
+- `pub fun GrpcServer.Port(self) -> I64` — Returns the actual bound TCP port.
+- `pub fun GrpcServer.SetMaxMessageSize(var self, maxBytes: I64)` — Configures the maximum accepted request message size in bytes.
+- `pub fun GrpcServer.RegisterUnary(var self, path: String, handler: GrpcHandler)` — Registers a unary RPC handler at `path` (e.g. `"/pkg.Service/Method"`).
+- `pub fun GrpcServer.RegisterServerStream(var self, path: String, handler: GrpcHandler)` — Registers a server-streaming RPC handler at `path`.
+- `pub fun GrpcServer.RegisterClientStream(var self, path: String, handler: GrpcHandler)` — Registers a client-streaming RPC handler at `path`.
+- `pub fun GrpcServer.ServeOne(self) -> Result[Unit,GrpcError]` — Accepts and serves all multiplexed RPCs on a single client HTTP/2 connection until EOF or `GOAWAY`.
+- `pub fun GrpcServer.Serve(self) -> Result[Unit,GrpcError]` — Accepts and serves incoming gRPC connections concurrently until `Close()` is called.
+- `pub fun GrpcServer.Close(var self)` — Closes the listening socket (idempotent).
+- `pub const HPACK_DEFAULT_MAX_TABLE_SIZE: I64` — Default maximum HPACK dynamic table size in octets (RFC 7541 / RFC 9113 `SETTINGS_HEADER_TABLE_SIZE`).
+- `pub const HPACK_ENTRY_OVERHEAD: I64` — Per-entry dynamic table overhead in octets specified by RFC 7541 §4.1.
+- `pub const HPACK_STATIC_TABLE_LEN: I64` — Number of entries in the RFC 7541 Appendix A static table.
+- `pub enum HpackIndexing { Incremental WithoutIndexing NeverIndexed }` — Indexing strategy when encoding an HPACK header field.
+- `pub struct HpackHeader { pub name: String pub value: String }` — An HTTP/2 header name-value pair.
+- `pub fun HpackHeader.New(name: String, value: String) -> HpackHeader` — Creates a new `HpackHeader`.
+- `pub fun HpackHeader.EntrySize(self) -> I64` — Returns the RFC 7541 §4.1 dynamic table size of this entry (`name.Len() + value.Len() + 32`).
+- `pub enum HpackError { UnexpectedEof InvalidIndex(I64) IntegerOverflow InvalidPrefix(I64) InvalidHuffmanPadding InvalidHuffmanEos TableSizeUpdateNotAllowed TableSizeExceedsLimit(I64, I64) }` — Errors produced during HPACK decoding or Huffman decoding.
+- `pub fun HpackError.Message(self) -> String` — Formats this HPACK error as a human-readable message.
+- `pub fun HpackError.ToString(self) -> String`
+- `pub fun StringToBytes(s: String) -> List[U8]` — Converts a `String` into a `List[U8]` of raw bytes.
+- `pub fun AppendStringBytes(buf: List[U8], s: String)` — Appends raw bytes of `s` into `buf`.
+- `pub fun BytesToString(data: List[U8]) -> String` — Converts a `List[U8]` of raw bytes into a `String`.
+- `pub fun StaticTableGet(index: I64) -> Option[HpackHeader]` — Looks up a 1-based entry in the RFC 7541 Appendix A static table (`1..=61`).
+- `pub fun StaticTableSearch(name: String, value: String) -> AnonPos(I64,Bool)` — Searches the static table for `(name, value)`, returning `(index, exactNameAndValueMatch)`.
+- `pub fun EncodePrefixInt(buf: List[U8], prefixBits: I64, firstByteMask: U8, value: I64)` — Encodes a non-negative integer using an `N`-bit prefix (`1 <= prefixBits <= 8`),
+- `pub fun DecodePrefixInt(data: List[U8], pos: I64, prefixBits: I64) -> Result[AnonPos(I64,I64),HpackError]` — Decodes an RFC 7541 §5.1 `N`-bit prefix integer starting at `data[pos]`.
+- `pub fun HuffmanEncode(data: List[U8]) -> List[U8]` — Encodes raw bytes using the RFC 7541 Appendix B canonical Huffman table.
+- `pub fun HuffmanEncodeString(s: String) -> List[U8]` — Encodes a string using the RFC 7541 Appendix B canonical Huffman table.
+- `pub fun HuffmanDecode(data: List[U8]) -> Result[List[U8],HpackError]` — Decodes RFC 7541 Appendix B Huffman-encoded bytes with strict EOS and padding validation.
+- `pub fun HuffmanDecodeToString(data: List[U8]) -> Result[String,HpackError]` — Decodes RFC 7541 Appendix B Huffman-encoded bytes into a `String`.
+- `pub struct HpackEncoder { /* private fields */ }` — Stateful RFC 7541 HPACK header block encoder.
+- `pub fun HpackEncoder.New() -> HpackEncoder` — Creates a new `HpackEncoder` with default 4096-byte dynamic table and Huffman compression enabled.
+- `pub fun HpackEncoder.WithMaxTableSize(maxSize: I64) -> HpackEncoder` — Creates a new `HpackEncoder` with a custom dynamic table max size.
+- `pub fun HpackEncoder.SetUseHuffman(var self, enabled: Bool)` — Enables or disables Huffman string literal compression on subsequent encodes.
+- `pub fun HpackEncoder.SetMaxTableSize(var self, newMax: I64)` — Updates the encoder's maximum dynamic table size and schedules RFC 7541 §4.2 size update signaling.
+- `pub fun HpackEncoder.DynamicTableLen(self) -> I64` — Returns the number of entries currently stored in the encoder's dynamic table.
+- `pub fun HpackEncoder.DynamicTableSize(self) -> I64` — Returns the current size in octets of the encoder's dynamic table.
+- `pub fun HpackEncoder.DynamicTableEntries(self) -> List[HpackHeader]` — Returns the encoder's dynamic table entries in RFC 7541 order (newest first).
+- `pub fun HpackEncoder.EncodeHeaderInto(var self, buf: List[U8], name: String, value: String, indexing: HpackIndexing, huffman: Bool)` — Appends a single encoded header representation to `buf` using explicit indexing and Huffman settings.
+- `pub fun HpackEncoder.Encode(var self, headers: List[HpackHeader]) -> List[U8]` — Encodes a list of headers into an HPACK header block using the encoder's default settings.
+- `pub fun HpackEncoder.EncodeWithOptions(var self, headers: List[HpackHeader], huffman: Bool, incremental: Bool) -> List[U8]` — Encodes a list of headers into an HPACK header block with explicit Huffman and indexing controls.
+- `pub struct HpackDecoder { /* private fields */ }` — Stateful RFC 7541 HPACK header block decoder.
+- `pub fun HpackDecoder.New() -> HpackDecoder` — Creates a new `HpackDecoder` with default 4096-byte dynamic table limit.
+- `pub fun HpackDecoder.WithMaxTableSize(maxSize: I64) -> HpackDecoder` — Creates a new `HpackDecoder` with an explicit protocol `SETTINGS_HEADER_TABLE_SIZE` limit.
+- `pub fun HpackDecoder.SetProtocolMaxTableSize(var self, limit: I64)` — Updates the protocol-level maximum allowed dynamic table size (RFC 7541 §6.3).
+- `pub fun HpackDecoder.DynamicTableLen(self) -> I64` — Returns the number of entries currently stored in the decoder's dynamic table.
+- `pub fun HpackDecoder.DynamicTableSize(self) -> I64` — Returns the current size in octets of the decoder's dynamic table.
+- `pub fun HpackDecoder.DynamicTableEntries(self) -> List[HpackHeader]` — Returns the decoder's dynamic table entries in RFC 7541 order (newest first).
+- `pub fun HpackDecoder.Decode(var self, block: List[U8]) -> Result[List[HpackHeader],HpackError]` — Decodes a complete HPACK header block into its ordered list of `HpackHeader`s.
+- `pub const H2_CLIENT_PREFACE: String` — RFC 9113 §3.4 HTTP/2 client connection preface (24 octets).
+- `pub const H2_FRAME_HEADER_LEN: I64` — Fixed HTTP/2 frame header size in bytes (RFC 9113 §4.1).
+- `pub const H2_DEFAULT_MAX_FRAME_SIZE: I64` — Default maximum HTTP/2 frame payload size (16,384 octets, RFC 9113 §6.5.2).
+- `pub const H2_MAX_ALLOWED_FRAME_SIZE: I64` — Maximum permissible `SETTINGS_MAX_FRAME_SIZE` (16,777,215 octets, RFC 9113 §6.5.2).
+- `pub const H2_DEFAULT_WINDOW_SIZE: I64` — Default HTTP/2 flow-control window size (65,535 octets, RFC 9113 §6.9.2).
+- `pub const H2_MAX_WINDOW_SIZE: I64` — Maximum HTTP/2 flow-control window size (`2^31 - 1`, RFC 9113 §6.9.1).
+- `pub const H2_MAX_STREAM_ID: U32` — Maximum valid HTTP/2 stream identifier (`2^31 - 1`, odd, RFC 9113 §5.1.1).
+- `pub const H2_FLAG_NONE: U8` — HTTP/2 frame flags (RFC 9113 §6).
+- `pub const H2_FLAG_END_STREAM: U8` — HTTP/2 frame flags (RFC 9113 §6).
+- `pub const H2_FLAG_ACK: U8` — HTTP/2 frame flags (RFC 9113 §6).
+- `pub const H2_FLAG_END_HEADERS: U8` — HTTP/2 frame flags (RFC 9113 §6).
+- `pub const H2_FLAG_PADDED: U8`
+- `pub const H2_FLAG_PRIORITY: U8`
+- `pub const H2_SETTING_HEADER_TABLE_SIZE: U16` — RFC 9113 §6.5.2 HTTP/2 SETTINGS parameter identifiers.
+- `pub const H2_SETTING_ENABLE_PUSH: U16` — RFC 9113 §6.5.2 HTTP/2 SETTINGS parameter identifiers.
+- `pub const H2_SETTING_MAX_CONCURRENT_STREAMS: U16` — RFC 9113 §6.5.2 HTTP/2 SETTINGS parameter identifiers.
+- `pub const H2_SETTING_INITIAL_WINDOW_SIZE: U16` — RFC 9113 §6.5.2 HTTP/2 SETTINGS parameter identifiers.
+- `pub const H2_SETTING_MAX_FRAME_SIZE: U16`
+- `pub const H2_SETTING_MAX_HEADER_LIST_SIZE: U16`
+- `pub enum H2FrameType { Data Headers Priority RstStream Settings PushPromise Ping GoAway WindowUpdate Continuation Unknown(U8) }` — RFC 9113 §6 HTTP/2 frame types.
+- `pub fun H2FrameType.FromU8(raw: U8) -> H2FrameType` — Decodes a raw 8-bit HTTP/2 frame type code.
+- `pub fun H2FrameType.ToU8(self) -> U8` — Encodes this frame type as its 8-bit wire code.
+- `pub fun H2FrameType.Name(self) -> String` — Returns a human-readable frame type name.
+- `pub enum H2ErrorCode { NoError ProtocolError InternalError FlowControlError SettingsTimeout StreamClosed FrameSizeError RefusedStream Cancel CompressionError ConnectError EnhanceYourCalm InadequateSecurity Http11Required Unknown(U32) }` — RFC 9113 §7 HTTP/2 error codes (`0x0`..`0xD`).
+- `pub fun H2ErrorCode.FromU32(raw: U32) -> H2ErrorCode` — Decodes a 32-bit wire error code into `H2ErrorCode`.
+- `pub fun H2ErrorCode.ToU32(self) -> U32` — Encodes this error code into its 32-bit wire value.
+- `pub fun H2ErrorCode.Name(self) -> String` — Returns the RFC 9113 symbolic name of this error code.
+- `pub enum H2Error { UnexpectedEof InvalidPreface ProtocolError(String) FrameSizeError(String) FlowControlError(String) CompressionError(String) StreamClosed(U32) RstStreamReceived(U32, H2ErrorCode) GoAwayReceived(U32, H2ErrorCode, String) IoError(String) }` — RFC 9113 §7 HTTP/2 error codes (`0x0`..`0xD`).
+- `pub fun H2Error.Message(self) -> String` — Formats this error into a human-readable string.
+- `pub fun H2Error.Code(self) -> H2ErrorCode` — Maps this error to its corresponding RFC 9113 wire `H2ErrorCode`.
+- `pub fun H2Error.ToString(self) -> String`
+- `pub fun AppendBytesRange(dst: List[U8], src: List[U8], start: I64, end: I64)` — Appends `src[start..end]` into `dst`.
+- `pub struct H2Setting { pub id: U16 pub value: U32 }` — A single RFC 9113 §6.5.1 HTTP/2 SETTINGS parameter pair.
+- `pub fun H2Setting.New(id: U16, value: U32) -> H2Setting` — Creates a new `H2Setting`.
+- `pub struct H2Settings { pub headerTableSize: I64 pub enablePush: Bool pub maxConcurrentStreams: I64 pub initialWindowSize: I64 pub maxFrameSize: I64 pub maxHeaderListSize: I64 }` — Active HTTP/2 connection settings negotiated via `SETTINGS` frames.
+- `pub fun H2Settings.Default() -> H2Settings` — Creates `H2Settings` initialized to RFC 9113 §6.5.2 defaults.
+- `pub fun H2Settings.Apply(var self, entries: List[H2Setting]) -> Result[Unit,H2Error]` — Applies a list of received `H2Setting` entries with RFC 9113 §6.5.2 validation.
+- `pub struct H2Frame { pub frameType: H2FrameType pub flags: U8 pub streamId: U32 pub payload: List[U8] }` — A decoded or outgoing RFC 9113 HTTP/2 frame.
+- `pub struct H2GoAwayInfo { pub lastStreamId: U32 pub errorCode: H2ErrorCode pub debugData: String }` — Parsed payload of a `GOAWAY` frame (RFC 9113 §6.8).
+- `pub struct H2PriorityInfo { pub exclusive: Bool pub streamDependency: U32 pub weight: U8 }` — Parsed payload of a `PRIORITY` frame or `HEADERS` priority section (RFC 9113 §6.3).
+- `pub fun H2Frame.New(frameType: H2FrameType, flags: U8, streamId: U32, payload: List[U8]) -> H2Frame` — Creates a raw `H2Frame`.
+- `pub fun H2Frame.Data(streamId: U32, data: List[U8], endStream: Bool) -> H2Frame` — Creates a `DATA` frame.
+- `pub fun H2Frame.Headers(streamId: U32, headerBlock: List[U8], endStream: Bool, endHeaders: Bool) -> H2Frame` — Creates a `HEADERS` frame.
+- `pub fun H2Frame.Continuation(streamId: U32, headerBlock: List[U8], endHeaders: Bool) -> H2Frame` — Creates a `CONTINUATION` frame.
+- `pub fun H2Frame.Priority(streamId: U32, exclusive: Bool, dependency: U32, weight: U8) -> H2Frame` — Creates a `PRIORITY` frame.
+- `pub fun H2Frame.RstStream(streamId: U32, code: H2ErrorCode) -> H2Frame` — Creates a `RST_STREAM` frame.
+- `pub fun H2Frame.Settings(settings: List[H2Setting]) -> H2Frame` — Creates a `SETTINGS` frame with the given settings list.
+- `pub fun H2Frame.SettingsAck() -> H2Frame` — Creates an empty `SETTINGS` ACK frame.
+- `pub fun H2Frame.Ping(opaqueData: List[U8], ack: Bool) -> H2Frame` — Creates a `PING` frame (payload must be 8 bytes; shorter inputs are zero-padded, longer truncated).
+- `pub fun H2Frame.GoAway(lastStreamId: U32, code: H2ErrorCode, debugData: String) -> H2Frame` — Creates a `GOAWAY` frame.
+- `pub fun H2Frame.WindowUpdate(streamId: U32, increment: U32) -> H2Frame` — Creates a `WINDOW_UPDATE` frame for connection (`streamId == 0`) or a specific stream.
+- `pub fun H2Frame.HasFlag(self, flag: U8) -> Bool` — Returns `true` if `flag` is set on this frame.
+- `pub fun EncodeH2Frame(frame: H2Frame) -> Result[List[U8],H2Error]` — Encodes an `H2Frame` into its RFC 9113 wire representation (9-byte header + payload).
+- `pub fun DecodeH2FrameAt(data: List[U8], offset: I64, maxFrameSize: I64) -> Result[AnonPos(H2Frame,I64),H2Error]` — Decodes one RFC 9113 HTTP/2 frame from `data[offset..]`, enforcing `maxFrameSize`.
+- `pub fun DecodeH2Frame(data: List[U8], maxFrameSize: I64) -> Result[AnonPos(H2Frame,I64),H2Error]` — Decodes one RFC 9113 HTTP/2 frame from the start of `data`, enforcing `maxFrameSize`.
+- `pub fun ExtractDataPayload(frame: H2Frame) -> Result[List[U8],H2Error]` — Extracts the unpadded application bytes from a `DATA` frame (RFC 9113 §6.1).
+- `pub fun ExtractHeaderBlockFragment(frame: H2Frame) -> Result[List[U8],H2Error]` — Extracts the HPACK header block fragment from a `HEADERS` frame, stripping `PADDED` and `PRIORITY` fields (RFC 9113 §6.2).
+- `pub fun ParseSettingsPayload(frame: H2Frame) -> Result[List[H2Setting],H2Error]` — Parses a `SETTINGS` frame payload, validating stream 0, ACK length 0, and 6-byte entry alignment (RFC 9113 §6.5).
+- `pub fun ParseWindowUpdatePayload(frame: H2Frame) -> Result[I64,H2Error]` — Parses a `WINDOW_UPDATE` frame payload, validating length == 4 and non-zero increment (RFC 9113 §6.9).
+- `pub fun ParseRstStreamPayload(frame: H2Frame) -> Result[H2ErrorCode,H2Error]` — Parses a `RST_STREAM` frame payload, validating stream != 0 and length == 4 (RFC 9113 §6.4).
+- `pub fun ParsePingPayload(frame: H2Frame) -> Result[List[U8],H2Error]` — Parses a `PING` frame payload, validating stream == 0 and length == 8 (RFC 9113 §6.7).
+- `pub fun ParseGoAwayPayload(frame: H2Frame) -> Result[H2GoAwayInfo,H2Error]` — Parses a `GOAWAY` frame payload, validating stream == 0 and length >= 8 (RFC 9113 §6.8).
+- `pub fun ParsePriorityPayload(frame: H2Frame) -> Result[H2PriorityInfo,H2Error]` — Parses a `PRIORITY` frame payload, validating stream != 0, length == 5, and no self-dependency (RFC 9113 §6.3).
+- `pub const H2_MAX_CONTINUATION_FRAMES: I64` — Conservative cap on `CONTINUATION` frames per header block (anti-DoS).
+- `pub const H2_MAX_HEADER_BLOCK_BYTES: I64` — Conservative cap on reassembled header block bytes across `HEADERS` + `CONTINUATION` (anti-DoS).
+- `pub struct H2AssembledHeaderBlock { pub streamId: U32 pub block: List[U8] pub endStream: Bool }` — Completed header block emitted by `H2HeaderAssembler`.
+- `pub struct H2HeaderAssembler { /* private fields */ }` — Stateful reassembler for HTTP/2 header blocks split across `HEADERS` and `CONTINUATION` frames.
+- `pub fun H2HeaderAssembler.New() -> H2HeaderAssembler` — Creates a new idle `H2HeaderAssembler`.
+- `pub fun H2HeaderAssembler.IsInProgress(self) -> Bool` — Returns `true` when expecting a `CONTINUATION` frame to complete an in-flight header block.
+- `pub fun H2HeaderAssembler.Feed(var self, frame: H2Frame) -> Result[Option[H2AssembledHeaderBlock],H2Error]` — Feeds an incoming frame into the header block assembler.
+- `pub enum H2StreamState { Idle Open HalfClosedLocal HalfClosedRemote Closed }` — RFC 9113 §5.1 HTTP/2 stream lifecycle states.
+- `pub fun H2StreamState.OnSendHeaders(self, endStream: Bool) -> Result[H2StreamState,H2Error]` — Transitions stream state upon sending `HEADERS` (with optional `END_STREAM`).
+- `pub fun H2StreamState.OnRecvHeaders(self, endStream: Bool) -> Result[H2StreamState,H2Error]` — Transitions stream state upon receiving `HEADERS` (with optional `END_STREAM`).
+- `pub fun H2StreamState.OnSendData(self, endStream: Bool) -> Result[H2StreamState,H2Error]` — Transitions stream state upon sending `DATA` (with optional `END_STREAM`).
+- `pub fun H2StreamState.OnRecvData(self, endStream: Bool) -> Result[H2StreamState,H2Error]` — Transitions stream state upon receiving `DATA` (with optional `END_STREAM`).
+- `pub struct H2FlowControl { pub connSendWindow: I64 pub connRecvWindow: I64 pub peerInitialWindowSize: I64 pub localInitialWindowSize: I64 /* private fields */ }` — RFC 9113 §6.9 connection-level and per-stream HTTP/2 flow-control tracker.
+- `pub fun H2FlowControl.New() -> H2FlowControl` — Creates a new `H2FlowControl` initialized to RFC 9113 65,535-byte default windows.
+- `pub fun H2FlowControl.EnsureStream(var self, streamId: U32)` — Registers a stream with initial send/receive windows if not already tracked.
+- `pub fun H2FlowControl.RemoveStream(var self, streamId: U32)` — Removes flow-control tracking for a closed stream.
+- `pub fun H2FlowControl.StreamSendWindow(self, streamId: U32) -> I64` — Returns the remaining send window for `streamId`.
+- `pub fun H2FlowControl.StreamRecvWindow(self, streamId: U32) -> I64` — Returns the remaining receive window for `streamId`.
+- `pub fun H2FlowControl.AvailableSendWindow(self, streamId: U32) -> I64` — Returns the maximum payload size currently sendable on `streamId` (`min(connSendWindow, streamSendWindow)`).
+- `pub fun H2FlowControl.OnPeerInitialWindowSize(var self, newInitial: I64) -> Result[Unit,H2Error]` — Adjusts all tracked stream send windows when the peer updates `SETTINGS_INITIAL_WINDOW_SIZE` (RFC 9113 §6.9.2).
+- `pub fun H2FlowControl.ApplySendWindowUpdate(var self, streamId: U32, increment: I64) -> Result[Unit,H2Error]` — Applies an incoming `WINDOW_UPDATE` increment for connection (`streamId == 0`) or a stream.
+- `pub fun H2FlowControl.ConsumeSendWindow(var self, streamId: U32, bytes: I64) -> Result[Unit,H2Error]` — Consumes `bytes` from both connection and stream send windows when transmitting `DATA`.
+- `pub fun H2FlowControl.ConsumeRecvWindow(var self, streamId: U32, bytes: I64) -> Result[AnonPos(I64,I64),H2Error]` — Consumes `bytes` from both connection and stream receive windows when receiving `DATA`.
+- `pub struct H2Request { pub streamId: U32 pub method: String pub scheme: String pub authority: String pub path: String pub headers: List[HpackHeader] pub body: List[U8] pub trailers: List[HpackHeader] }` — A complete HTTP/2 request assembled from `HEADERS`, `DATA`, and optional trailing `HEADERS`.
+- `pub enum H2StreamEvent { Headers(U32, List[HpackHeader], Bool) Data(U32, List[U8], Bool) RstStream(U32, H2ErrorCode) GoAway(U32, H2ErrorCode, String) }`
+- `pub struct H2ClientOptions { pub host: String pub port: I64 pub tlsEnabled: Bool pub rootCaPem: String pub serverName: String pub readTimeoutMs: I64 pub writeTimeoutMs: I64 pub connectTimeoutMs: I64 }` — Stream-level event emitted by `H2Conn.ReadEvent`.
+- `pub fun H2ClientOptions.Default() -> H2ClientOptions` — Returns conservative plaintext defaults (`127.0.0.1:0`, no timeouts).
+- `pub struct H2ServerOptions { pub tlsEnabled: Bool pub certPem: String pub keyPem: String pub readTimeoutMs: I64 pub writeTimeoutMs: I64 }` — Defaulted HTTP/2 server options (plaintext `h2c` unless `tlsEnabled` + PEM are set).
+- `pub fun H2ServerOptions.Default() -> H2ServerOptions` — Returns conservative plaintext defaults.
+- `pub struct H2Conn { pub isClient: Bool pub localSettings: H2Settings pub peerSettings: H2Settings pub flow: H2FlowControl pub peerMaxStreamId: U32 /* private fields */ }`
+- `pub fun H2Client.Connect(host: String, port: I64) -> Result[H2Client,H2Error]` — Reusable pure-Lin HTTP/2 prior-knowledge (`h2c`) client supporting multiplexed requests and streaming.
+- `pub fun H2Client.ConnectWithOptions(opts: H2ClientOptions) -> Result[H2Client,H2Error]` — Connects to `host:port` using full options: plaintext `h2c` by default, or verified
+- `pub fun H2Client.SetReadTimeoutMs(var self, ms: I64)` — Sets the underlying TCP read timeout in milliseconds (`0` disables timeout).
+- `pub fun H2Client.SetWriteTimeoutMs(var self, ms: I64)` — Sets the underlying TCP write timeout in milliseconds (`0` disables timeout).
+- `pub fun H2Client.NextStreamId(var self) -> U32` — Allocates the next odd client-initiated HTTP/2 stream ID (`1, 3, 5, ...`).
+- `pub fun H2Client.TryNextStreamId(var self) -> Result[U32,H2Error]` — Allocates the next odd client-initiated HTTP/2 stream ID or returns `.Err(.ProtocolError(...))`
+- `pub fun H2Client.OpenStream(var self, method: String, path: String, extraHeaders: List[HpackHeader], endStream: Bool) -> Result[U32,H2Error]` — Opens a new HTTP/2 stream by sending pseudo-headers and `extraHeaders`, returning the allocated stream ID.
+- `pub fun H2Client.StartRequest(var self, method: String, path: String, extraHeaders: List[HpackHeader], body: List[U8]) -> Result[U32,H2Error]` — Starts an HTTP/2 request (sending headers + optional body) without blocking for the response,
+- `pub fun H2Client.CollectResponses(var self, streamIds: List[U32]) -> Result[Map[U32,H2Response],H2Error]` — Collects complete `H2Response`s for all requested `streamIds` (handling arbitrarily interleaved frames).
+- `pub fun H2Client.Request(var self, method: String, path: String, extraHeaders: List[HpackHeader], body: List[U8]) -> Result[H2Response,H2Error]` — Sends a single HTTP/2 request and waits for its complete response (including body and trailers).
+- `pub fun H2Client.Close(var self)` — Sends a graceful `GOAWAY(NO_ERROR)` and closes the connection.
+- `pub struct H2Server { pub tlsEnabled: Bool /* private fields */ }`
+- `pub fun H2Server.Bind(host: String, port: I64) -> Result[H2Server,H2Error]` — Reusable pure-Lin HTTP/2 prior-knowledge (`h2c`) server supporting multiplexed streams.
+- `pub fun H2Server.BindWithOptions(host: String, port: I64, opts: H2ServerOptions) -> Result[H2Server,H2Error]` — Binds and listens using full options: plaintext `h2c` by default, or TLS 1.3 with
+- `pub fun H2Server.BindTls(host: String, port: I64, tlsConfig: tls.TlsServerConfig) -> Result[H2Server,H2Error]` — Binds and listens for HTTP/2 over TLS 1.3 using a pre-built `tls.TlsServerConfig`.
+- `pub fun H2Server.Port(self) -> I64` — Returns the actual bound TCP port.
+- `pub fun H2Server.AcceptConn(self) -> Result[H2Conn,H2Error]` — Accepts one TCP connection and completes the server-side HTTP/2 (or TLS 1.3 + ALPN `h2`) handshake.
+- `pub fun H2Server.ServeConn(var conn: H2Conn, handler: Func(H2Request)->H2Response) -> Result[Unit,H2Error]` — Serves all multiplexed requests on an accepted `H2Conn` until EOF or `GOAWAY`.
+- `pub fun H2Server.ServeOne(self, handler: Func(H2Request)->H2Response) -> Result[Unit,H2Error]` — Accepts and serves a single HTTP/2 client connection (all multiplexed streams on that connection).
+- `pub fun H2Server.Serve(self, handler: Func(H2Request)->H2Response) -> Result[Unit,H2Error]` — Accepts incoming HTTP/2 connections in a loop, spawning a task per connection.
+- `pub fun H2Server.Close(var self)` — Closes the listening socket (idempotent).
+- `pub fun H2Conn.ClientHandshake(stream: net.TcpStream) -> Result[H2Conn,H2Error]` — Bidirectional RFC 9113 HTTP/2 connection backed by a plaintext or TLS 1.3 `Transport`.
+- `pub fun H2Conn.ClientHandshakeTransport(transport: Transport) -> Result[H2Conn,H2Error]` — Performs a client-side HTTP/2 handshake over an established `Transport`
+- `pub fun H2Conn.ServerHandshake(stream: net.TcpStream) -> Result[H2Conn,H2Error]` — Performs a server-side HTTP/2 prior-knowledge (`h2c`) handshake over a raw TCP `stream`.
+- `pub fun H2Conn.ServerHandshakeTransport(transport: Transport) -> Result[H2Conn,H2Error]` — Performs a server-side HTTP/2 handshake over an established `Transport`.
+- `pub fun H2Conn.IsClosed(self) -> Bool` — Returns `true` if this connection has been closed.
+- `pub fun H2Conn.SetReadTimeoutMs(var self, ms: I64)` — Sets the underlying read timeout in milliseconds (`0` disables timeout; TLS timeouts
+- `pub fun H2Conn.SetWriteTimeoutMs(var self, ms: I64)` — Sets the underlying write timeout in milliseconds (`0` disables timeout; TLS timeouts
+- `pub fun H2Conn.Close(var self)` — Closes the underlying TCP connection (idempotent).
+- `pub fun H2Conn.SendFrame(var self, frame: H2Frame) -> Result[Unit,H2Error]` — Encodes and writes a single raw `H2Frame` to the TCP stream.
+- `pub fun H2Conn.ReadRawFrame(var self) -> Result[H2Frame,H2Error]` — Reads the next complete raw `H2Frame` from the TCP stream.
+- `pub fun H2Conn.SendHeaders(var self, streamId: U32, headers: List[HpackHeader], endStream: Bool) -> Result[Unit,H2Error]` — Sends HPACK-encoded `headers` on `streamId`, automatically splitting across `CONTINUATION` frames if needed.
+- `pub fun H2Conn.SendData(var self, streamId: U32, data: List[U8], endStream: Bool) -> Result[Unit,H2Error]` — Sends `data` on `streamId`, honoring peer `MAX_FRAME_SIZE` and RFC 9113 connection/stream flow-control windows.
+- `pub fun H2Conn.SendResponse(var self, streamId: U32, resp: H2Response) -> Result[Unit,H2Error]` — Sends a complete HTTP/2 response (`HEADERS`, optional `DATA`, optional trailing `HEADERS`) on `streamId`.
+- `pub fun H2Conn.SendRstStream(var self, streamId: U32, code: H2ErrorCode) -> Result[Unit,H2Error]` — Sends a `RST_STREAM` frame and closes the stream locally.
+- `pub fun H2Conn.SendPing(var self, opaqueData: List[U8]) -> Result[Unit,H2Error]` — Sends a `PING` frame with 8-byte opaque payload.
+- `pub fun H2Conn.SendGoAway(var self, lastStreamId: U32, code: H2ErrorCode, debugData: String) -> Result[Unit,H2Error]` — Sends a `GOAWAY` frame announcing graceful or error shutdown.
+- `pub fun H2Conn.SendWindowUpdate(var self, streamId: U32, increment: I64) -> Result[Unit,H2Error]` — Sends a `WINDOW_UPDATE` frame for connection (`0`) or a stream.
+- `pub fun H2Conn.ReadEvent(var self) -> Result[H2StreamEvent,H2Error]` — Reads the next stream-level `H2StreamEvent`, automatically processing `SETTINGS`, `PING`, `WINDOW_UPDATE`, and `PRIORITY`.
+- `pub fun AllocateClientStreamId(var nextStreamId: U32) -> Result[U32,H2Error]` — Allocates the next odd 31-bit HTTP/2 client stream ID (`1, 3, 5, ..., 2^31 - 1`) from
+- `pub struct H2Client { pub conn: H2Conn pub authority: String pub scheme: String /* private fields */ }`
+- `pub fun ValidateH2Headers(headers: List[HpackHeader], isResponse: Bool, isTrailers: Bool) -> Result[Unit,H2Error]` — Validates HTTP/2 header field names and pseudo-header rules (RFC 9113 §8.2, §8.3): field names
+- `pub fun H2Request.FromParts(streamId: U32, rawHeaders: List[HpackHeader], body: List[U8], trailers: List[HpackHeader]) -> H2Request` — Builds an `H2Request` from decoded initial headers, body bytes, and trailers.
+- `pub fun H2Request.GetHeader(self, name: String) -> Option[String]` — Looks up the first regular request header matching `name` (exact lowercase per HTTP/2).
+- `pub struct H2Response { pub streamId: U32 pub status: I64 pub headers: List[HpackHeader] pub body: List[U8] pub trailers: List[HpackHeader] }` — A complete HTTP/2 response assembled from `HEADERS`, `DATA`, and optional trailing `HEADERS`.
+- `pub fun H2Response.New(status: I64, headers: List[HpackHeader], body: List[U8], trailers: List[HpackHeader]) -> H2Response` — Creates an `H2Response` with status code, headers, body, and trailers.
+- `pub fun H2Response.FromParts(streamId: U32, rawHeaders: List[HpackHeader], body: List[U8], trailers: List[HpackHeader]) -> H2Response` — Builds an `H2Response` from decoded initial headers, body bytes, and trailers.
+- `pub fun H2Response.GetHeader(self, name: String) -> Option[String]` — Looks up the first response header matching `name`.
+- `pub fun H2Response.GetTrailer(self, name: String) -> Option[String]` — Looks up the first trailer matching `name`, falling back to response headers (for Trailers-Only responses).
+- `pub enum Transport { Plain(net.TcpStream) Tls(tls.TlsStream) }` — Transport over an unencrypted TCP stream or a TLS 1.3 stream.
+- `pub struct TransportConfig { pub host: String pub port: I64 pub tlsEnabled: Bool pub rootCaPem: String pub serverName: String pub readTimeoutMs: I64 pub writeTimeoutMs: I64 pub connectTimeoutMs: I64 pub alpnProtocols: List[String] pub requireAlpn: String }` — Defaulted connection options for `Transport` (plaintext unless `tlsEnabled` is set).
+- `pub fun TransportConfig.Default() -> TransportConfig` — Returns conservative plaintext defaults (`127.0.0.1:0`, no TLS).
+- `pub fun Transport.IsTls(self) -> Bool` — Returns `true` when this transport carries a TLS 1.3 stream.
+- `pub fun Transport.NegotiatedAlpn(self) -> String` — Returns the negotiated ALPN protocol (`""` for plaintext or when none was negotiated).
+- `pub fun Transport.ReadInto(var self, buf: List[U8], max: I64) -> Result[I64,io.IoError]` — Appends up to `max` bytes from the transport into `buf` and returns the byte count.
+- `pub fun Transport.WriteAll(var self, data: Slice[U8]) -> Result[Unit,io.IoError]` — Writes all bytes of `data` to the transport using zero-copy `Slice[U8]` chunks for plain TCP.
+- `pub fun Transport.WriteBytes(var self, data: List[U8]) -> Result[Unit,io.IoError]` — Writes all bytes of a `List[U8]` (zero-copy `io.WriteAll` on plain TCP, direct TLS record write).
+- `pub fun Transport.WriteString(var self, text: String) -> Result[Unit,io.IoError]` — Writes all bytes of a `String` wire frame (zero-copy `io.WriteAll` on plain TCP).
+- `pub fun Transport.SetReadTimeoutMs(var self, ms: I64)` — Updates the read timeout in milliseconds on a plaintext socket.
+- `pub fun Transport.SetWriteTimeoutMs(var self, ms: I64)` — Updates the write timeout in milliseconds on a plaintext socket (`Tls` is a no-op).
+- `pub fun Transport.SetTimeoutMs(var self, readMs: I64, writeMs: I64)` — Updates both read and write timeouts (`readMs`, `writeMs`) in milliseconds.
+- `pub fun Transport.Close(var self)` — Closes the transport and releases the underlying socket (idempotent).
+- `pub fun Transport.Read(var self, buf: List[U8], max: I64) -> Result[I64,io.IoError]` — Appends up to `max` bytes into `buf`, implementing `std.io.Reader`.
+- `pub fun Transport.Write(var self, data: Slice[U8]) -> Result[I64,io.IoError]` — Writes all bytes of `data`, implementing `std.io.Writer`.
+- `pub fun ConnectTransport(config: TransportConfig) -> Result[Transport,io.IoError]` — Connects to `config.host:config.port` and returns a plaintext or verified TLS 1.3 transport.
+- `pub fun AcceptTlsTransport(tcp: net.TcpStream, config: tls.TlsServerConfig, requireAlpn: String) -> Result[Transport,io.IoError]` — Performs a verified TLS 1.3 server handshake on an accepted TCP stream and requires `requireAlpn`.
+

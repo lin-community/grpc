@@ -1,0 +1,410 @@
+@file:When(BuildTarget.HAS_NET)
+
+import std.net
+
+import std.time
+
+import tls
+
+def H2Client {
+	/// Reusable pure-Lin HTTP/2 prior-knowledge (`h2c`) client supporting multiplexed requests and streaming.
+
+	/// Connects to `host:port` over TCP and completes the HTTP/2 prior-knowledge (`h2c`) handshake.
+	pub fun Connect(host: String, port: I64) -> H2Client ! H2Error {
+		var opts = H2ClientOptions.Default()
+		opts.host = host
+		opts.port = port
+		H2Client.ConnectWithOptions(opts)
+	}
+
+	/// Connects to `host:port` using full options: plaintext `h2c` by default, or verified
+	/// TLS 1.3 with mandatory ALPN `"h2"` when `opts.tlsEnabled` is true.
+	///
+	/// A TLS handshake/verification/ALPN failure is returned as an error and never
+	/// downgrades to plaintext.
+	pub fun ConnectWithOptions(opts: H2ClientOptions) -> H2Client ! H2Error {
+		var tcfg = TransportConfig.Default()
+		tcfg.host = opts.host
+		tcfg.port = opts.port
+		tcfg.tlsEnabled = opts.tlsEnabled
+		tcfg.rootCaPem = opts.rootCaPem
+		tcfg.serverName = opts.serverName
+		tcfg.readTimeoutMs = opts.readTimeoutMs
+		tcfg.writeTimeoutMs = opts.writeTimeoutMs
+		tcfg.connectTimeoutMs = opts.connectTimeoutMs
+		if opts.tlsEnabled {
+			let alpn: List[String] = ["h2"]
+			tcfg.alpnProtocols = alpn
+			tcfg.requireAlpn = "h2"
+		}
+		let transport = match ConnectTransport(tcfg) {
+			.Ok(t) => t
+			.Err(e) => return .Err(.IoError(e.ToString()))
+		}
+		let conn = match H2Conn.ClientHandshakeTransport(transport) {
+			.Ok(c) => c
+			.Err(e) => {
+				var t = transport
+				t.Close()
+				return .Err(e)
+			}
+		}
+		let authority = opts.host + ":" + opts.port.ToString()
+		let scheme = if opts.tlsEnabled { "https" } else { "http" }
+		.Ok(H2Client{
+			conn: conn
+			authority: authority
+			scheme: scheme
+			nextStreamId: 1u32
+		})
+	}
+
+	/// Sets the underlying TCP read timeout in milliseconds (`0` disables timeout).
+	pub fun SetReadTimeoutMs(var self, ms: I64) {
+		self.conn.SetReadTimeoutMs(ms)
+	}
+
+	/// Sets the underlying TCP write timeout in milliseconds (`0` disables timeout).
+	pub fun SetWriteTimeoutMs(var self, ms: I64) {
+		self.conn.SetWriteTimeoutMs(ms)
+	}
+
+	/// Allocates the next odd client-initiated HTTP/2 stream ID (`1, 3, 5, ...`).
+	/// Returns `0` as an exhaustion sentinel once the 31-bit odd ID space is exhausted;
+	/// prefer `TryNextStreamId` to receive an explicit `.Err(.ProtocolError(...))`.
+
+	pub fun NextStreamId(var self) -> U32 {
+		match self.TryNextStreamId() {
+			.Ok(sid) => sid
+			.Err(_) => 0u32
+		}
+	}
+
+	/// Allocates the next odd client-initiated HTTP/2 stream ID or returns `.Err(.ProtocolError(...))`
+	/// when the 31-bit odd stream ID space (`1..2^31-1`) is exhausted (never wraps or reuses IDs).
+
+	pub fun TryNextStreamId(var self) -> U32 ! H2Error {
+		var current = self.nextStreamId
+		let sid = try AllocateClientStreamId(var current)
+		self.nextStreamId = current
+		.Ok(sid)
+	}
+
+	/// Opens a new HTTP/2 stream by sending pseudo-headers and `extraHeaders`, returning the allocated stream ID.
+
+	pub fun OpenStream(var self, method: String, path: String, extraHeaders: List[HpackHeader], endStream: Bool) -> U32 ! H2Error {
+		let sid = try self.TryNextStreamId()
+		let allHeaders: List[HpackHeader] = List[HpackHeader].WithCapacity(4 + extraHeaders.Len())
+		allHeaders.Push(HpackHeader.New(":method", method))
+		allHeaders.Push(HpackHeader.New(":scheme", self.scheme))
+		allHeaders.Push(HpackHeader.New(":path", path))
+		allHeaders.Push(HpackHeader.New(":authority", self.authority))
+		allHeaders.AppendAll(extraHeaders)
+		_ = try self.conn.SendHeaders(sid, allHeaders, endStream)
+		.Ok(sid)
+	}
+
+	/// Starts an HTTP/2 request (sending headers + optional body) without blocking for the response,
+	/// returning its stream ID for concurrent multiplexing via `CollectResponses`.
+
+	pub fun StartRequest(var self, method: String, path: String, extraHeaders: List[HpackHeader], body: List[U8]) -> U32 ! H2Error {
+		let hasBody = body.Len() > 0
+		let sid = try self.OpenStream(method, path, extraHeaders, !hasBody)
+		if hasBody {
+			_ = try self.conn.SendData(sid, body, true)
+		}
+		.Ok(sid)
+	}
+
+	/// Collects complete `H2Response`s for all requested `streamIds` (handling arbitrarily interleaved frames).
+
+	pub fun CollectResponses(var self, streamIds: List[U32]) -> Map[U32, H2Response] ! H2Error {
+		let partials: Map[U32, PartialH2Response] = [:]
+		let wanted: Map[U32, Bool] = [:]
+		var remaining = streamIds.Len()
+		var i: I64 = 0
+		for i < streamIds.Len() {
+			let sid = streamIds[i]
+			partials.Set(sid, PartialH2Response.New())
+			wanted.Set(sid, true)
+			i += 1
+		}
+
+		for remaining > 0 {
+			let ev = try self.conn.ReadEvent()
+			match ev {
+				.Headers(sid, hdrs, endStream) => {
+					if wanted.Has(sid) {
+						var p = partials.GetOr(sid, PartialH2Response.New())
+						if !p.hasInitialHeaders {
+							p.hasInitialHeaders = true
+							p.headers = hdrs
+						} else {
+							p.trailers.AppendAll(hdrs)
+						}
+						if endStream && !p.done {
+							p.done = true
+							remaining -= 1
+						}
+						partials.Set(sid, p)
+					}
+				}
+				.Data(sid, chunk, endStream) => {
+					if wanted.Has(sid) {
+						var p = partials.GetOr(sid, PartialH2Response.New())
+						p.body.AppendAll(chunk)
+						if endStream && !p.done {
+							p.done = true
+							remaining -= 1
+						}
+						partials.Set(sid, p)
+					}
+				}
+				.RstStream(sid, code) => {
+					if wanted.Has(sid) { return .Err(.RstStreamReceived(sid, code)) }
+				}
+				.GoAway(lastSid, code, dbg) => {
+					return .Err(.GoAwayReceived(lastSid, code, dbg))
+				}
+			}
+		}
+
+		let out: Map[U32, H2Response] = [:]
+		var j: I64 = 0
+		for j < streamIds.Len() {
+			let sid = streamIds[j]
+			let p = partials.GetOr(sid, PartialH2Response.New())
+			out.Set(sid, H2Response.FromParts(sid, p.headers, p.body, p.trailers))
+			j += 1
+		}
+		.Ok(out)
+	}
+
+	/// Sends a single HTTP/2 request and waits for its complete response (including body and trailers).
+
+	pub fun Request(var self, method: String, path: String, extraHeaders: List[HpackHeader], body: List[U8]) -> H2Response ! H2Error {
+		let sid = try self.StartRequest(method, path, extraHeaders, body)
+		let resMap = try self.CollectResponses([sid])
+		match resMap.Get(sid) {
+			.Some(resp) => .Ok(resp)
+			.None => .Err(.ProtocolError("missing response for stream " + (sid as I64).ToString()))
+		}
+	}
+
+	/// Sends a graceful `GOAWAY(NO_ERROR)` and closes the connection.
+
+	pub fun Close(var self) {
+		if !self.conn.IsClosed() {
+			_ = self.conn.SendGoAway(self.conn.peerMaxStreamId, .NoError, "")
+			self.conn.Close()
+		}
+	}
+}
+
+struct PartialH2Request {
+	hasInitialHeaders: Bool
+	headers: List[HpackHeader]
+	body: List[U8]
+	trailers: List[HpackHeader]
+}
+
+def PartialH2Request {
+	// ============================================================================
+	// H2Server: Multiplexed HTTP/2 h2c Server
+	// ============================================================================
+
+	fun New() -> PartialH2Request {
+		PartialH2Request{
+			hasInitialHeaders: false
+			headers: []
+			body: []
+			trailers: []
+		}
+	}
+}
+
+pub struct H2Server {
+	listener: net.TcpListener
+	pub tlsEnabled: Bool
+	closed: Bool
+	tlsConfig: ?tls.TlsServerConfig
+}
+
+def H2Server {
+	/// Reusable pure-Lin HTTP/2 prior-knowledge (`h2c`) server supporting multiplexed streams.
+
+	/// Binds and listens on `host:port` (pass `0` for an ephemeral port).
+	pub fun Bind(host: String, port: I64) -> H2Server ! H2Error {
+		H2Server.BindWithOptions(host, port, H2ServerOptions.Default())
+	}
+
+	/// Binds and listens using full options: plaintext `h2c` by default, or TLS 1.3 with
+	/// mandatory ALPN `"h2"` when `opts.tlsEnabled` is true and `certPem`/`keyPem` are provided.
+	pub fun BindWithOptions(host: String, port: I64, opts: H2ServerOptions) -> H2Server ! H2Error {
+		if !opts.tlsEnabled { return H2Server.BindInternal(host, port, .None) }
+		let cfg = match tls.TlsServerConfig.FromEd25519Pem(opts.certPem, opts.keyPem) {
+			.Ok(c) => c
+			.Err(e) => return .Err(.IoError("invalid TLS server certificate/key PEM: " + e))
+		}
+		H2Server.BindTls(host, port, cfg)
+	}
+
+	/// Binds and listens for HTTP/2 over TLS 1.3 using a pre-built `tls.TlsServerConfig`.
+	///
+	/// ALPN is restricted to `"h2"` and clients that do not negotiate `"h2"` are rejected.
+	pub fun BindTls(host: String, port: I64, tlsConfig: tls.TlsServerConfig) -> H2Server ! H2Error {
+		var cfg = tlsConfig
+		let alpn: List[String] = ["h2"]
+		cfg.alpnProtocols = alpn
+		H2Server.BindInternal(host, port, .Some(cfg))
+	}
+
+	fun BindInternal(host: String, port: I64, tlsConfig: ?tls.TlsServerConfig) -> H2Server ! H2Error {
+		let addr = try ResolveSocketAddr(host, port)
+		match net.TcpListener.Listen(addr) {
+			.Ok(l) => {
+				let isTls = match tlsConfig {
+					.Some(_) => true
+					.None => false
+				}
+				.Ok(H2Server{
+					listener: l
+					tlsEnabled: isTls
+					closed: false
+					tlsConfig: tlsConfig
+				})
+			}
+			.Err(e) => .Err(.IoError(e.ToString()))
+		}
+	}
+
+	/// Returns the actual bound TCP port.
+
+	pub fun Port(self) -> I64 {
+		self.listener.Port() as I64
+	}
+
+	/// Accepts one TCP connection and completes the server-side HTTP/2 (or TLS 1.3 + ALPN `h2`) handshake.
+
+	pub fun AcceptConn(self) -> H2Conn ! H2Error {
+		let tcp = match self.listener.Accept() {
+			.Ok(s) => s
+			.Err(e) => {
+				return .Err(.IoError(e.ToString()))
+			}
+		}
+		if let .Some(cfg) = self.tlsConfig {
+			let transport = match AcceptTlsTransport(tcp, cfg, "h2") {
+				.Ok(t) => t
+				.Err(e) => return .Err(.IoError(e.ToString()))
+			}
+			match H2Conn.ServerHandshakeTransport(transport) {
+				.Ok(c) => return .Ok(c)
+				.Err(e) => {
+					var t = transport
+					t.Close()
+					return .Err(e)
+				}
+			}
+		}
+		H2Conn.ServerHandshake(tcp)
+	}
+
+	/// Serves all multiplexed requests on an accepted `H2Conn` until EOF or `GOAWAY`.
+
+	pub fun ServeConn(var conn: H2Conn, handler: (H2Request) -> H2Response) -> Unit ! H2Error {
+		let inFlight: Map[U32, PartialH2Request] = [:]
+		for {
+			match conn.ReadEvent() {
+				.Ok(ev) => {
+					match ev {
+						.Headers(sid, hdrs, endStream) => {
+							var p = inFlight.GetOr(sid, PartialH2Request.New())
+							if !p.hasInitialHeaders {
+								p.hasInitialHeaders = true
+								p.headers = hdrs
+							} else {
+								p.trailers.AppendAll(hdrs)
+							}
+							if endStream {
+								_ = inFlight.Delete(sid)
+								let req = H2Request.FromParts(sid, p.headers, p.body, p.trailers)
+								let resp = handler(req)
+								_ = try conn.SendResponse(sid, resp)
+							} else {
+								inFlight.Set(sid, p)
+							}
+						}
+						.Data(sid, chunk, endStream) => {
+							var p = inFlight.GetOr(sid, PartialH2Request.New())
+							p.body.AppendAll(chunk)
+							if endStream {
+								_ = inFlight.Delete(sid)
+								let req = H2Request.FromParts(sid, p.headers, p.body, p.trailers)
+								let resp = handler(req)
+								_ = try conn.SendResponse(sid, resp)
+							} else {
+								inFlight.Set(sid, p)
+							}
+						}
+						.RstStream(sid, _) => {
+							_ = inFlight.Delete(sid)
+						}
+						.GoAway(_, _, _) => {
+							conn.Close()
+							return .Ok(.())
+						}
+					}
+				}
+				.Err(err) => {
+					conn.Close()
+					match err {
+						.UnexpectedEof => {
+							return .Ok(.())
+						}
+						_ => {
+							return .Err(err)
+						}
+					}
+				}
+			}
+		}
+		.Ok(.())
+	}
+
+	/// Accepts and serves a single HTTP/2 client connection (all multiplexed streams on that connection).
+
+	pub fun ServeOne(self, handler: (H2Request) -> H2Response) -> Unit ! H2Error {
+		var conn = try self.AcceptConn()
+		H2Server.ServeConn(var conn, handler)
+	}
+
+	/// Accepts incoming HTTP/2 connections in a loop, spawning a task per connection.
+
+	pub fun Serve(self, handler: (H2Request) -> H2Response) -> Unit ! H2Error {
+		for !self.closed {
+			match self.AcceptConn() {
+				.Ok(accepted) => {
+					_ = spawn {
+						var conn = accepted
+						_ = H2Server.ServeConn(var conn, handler)
+					}
+				}
+				.Err(e) => {
+					if self.closed { return .Ok(.()) }
+					return .Err(e)
+				}
+			}
+		}
+		.Ok(.())
+	}
+
+	/// Closes the listening socket (idempotent).
+
+	pub fun Close(var self) {
+		if !self.closed {
+			self.closed = true
+			self.listener.Close()
+		}
+	}
+}
