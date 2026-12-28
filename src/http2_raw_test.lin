@@ -122,56 +122,54 @@ struct CustomHookCounters {
 }
 
 fun WrapTcpAsCustomTransport(tcp: net.TcpStream, alpn: String, hooks: Mutex[CustomHookCounters]) -> Transport {
-	let mu = Mutex[net.TcpStream].New(tcp)
 	let custom = H2CustomTransport{
 		readInto: (buf: List[U8], max: I64) => {
-			mu.With((s) => { (*s).Read(buf, max) })
+			var s = tcp
+			s.Read(buf, max)
 		}
 		writeAll: (data: Slice[U8]) => {
-			let copy = List[U8].WithCapacity(data.Len())
-			if data.Len() > 0 {
-				copy.AppendSlice(data)
-			}
-			mu.With((s) => {
-				var off: I64 = 0
-				let total = copy.Len()
-				for off < total {
-					match (*s).Write(copy[off..total]) {
-						.Ok(n) => {
-							if n <= 0 {
-								return .Err(io.IoError.New(.WriteZero, "custom tcp closed"))
-							}
-							off += n
+			var s = tcp
+			var off: I64 = 0
+			let total = data.Len()
+			for off < total {
+				match s.Write(data[off..total]) {
+					.Ok(n) => {
+						if n <= 0 {
+							return .Err(io.IoError.New(.WriteZero, "custom tcp closed"))
 						}
-						.Err(e) => {
-							if e.kind == .Interrupted {
-								continue
-							}
-							return .Err(e)
+						off += n
+					}
+					.Err(e) => {
+						if e.kind == .Interrupted {
+							continue
 						}
+						return .Err(e)
 					}
 				}
-				.Ok(.())
-			})
+			}
+			.Ok(.())
 		}
 		setReadTimeoutMs: (ms: I64) => {
 			hooks.With((h) => {
 				(*h).lastReadTimeoutMs = ms
 			})
-			mu.With((s) => { (*s).SetReadTimeout(time.Duration.FromMillis(ms)) })
+			var s = tcp
+			s.SetReadTimeout(time.Duration.FromMillis(ms))
 		}
 		setWriteTimeoutMs: (ms: I64) => {
 			hooks.With((h) => {
 				(*h).lastWriteTimeoutMs = ms
 			})
-			mu.With((s) => { (*s).SetWriteTimeout(time.Duration.FromMillis(ms)) })
+			var s = tcp
+			s.SetWriteTimeout(time.Duration.FromMillis(ms))
 		}
 		negotiatedAlpn: () => alpn
 		close: () => {
 			hooks.With((h) => {
 				(*h).closeCalls += 1
 			})
-			mu.With((s) => { (*s).Close() })
+			var s = tcp
+			s.Close()
 		}
 	}
 	Transport.Custom(custom)
@@ -179,10 +177,11 @@ fun WrapTcpAsCustomTransport(tcp: net.TcpStream, alpn: String, hooks: Mutex[Cust
 
 fun WrapCommunityTlsAsCustomTransport(stream: tls.TlsStream, hooks: Mutex[CustomHookCounters]) -> Transport {
 	let alpn = stream.NegotiatedAlpn()
-	let mu = Mutex[tls.TlsStream].New(stream)
+	let readMu = Mutex[tls.TlsStream].New(stream)
+	let writeMu = Mutex[tls.TlsStream].New(stream)
 	let custom = H2CustomTransport{
 		readInto: (buf: List[U8], max: I64) => {
-			mu.With((s) => {
+			readMu.With((s) => {
 				match (*s).Read(max) {
 					.Ok(chunk) => {
 						if chunk.Len() == 0 {
@@ -200,7 +199,7 @@ fun WrapCommunityTlsAsCustomTransport(stream: tls.TlsStream, hooks: Mutex[Custom
 			if data.Len() > 0 {
 				tmp.AppendSlice(data)
 			}
-			mu.With((s) => {
+			writeMu.With((s) => {
 				match (*s).WriteAll(tmp) {
 					.Ok(_) => .Ok(.())
 					.Err(msg) => .Err(io.IoError.New(.Other, msg))
@@ -222,7 +221,7 @@ fun WrapCommunityTlsAsCustomTransport(stream: tls.TlsStream, hooks: Mutex[Custom
 			hooks.With((h) => {
 				(*h).closeCalls += 1
 			})
-			mu.With((s) => { (*s).Close() })
+			writeMu.With((s) => { (*s).Close() })
 		}
 	}
 	Transport.Custom(custom)
@@ -984,4 +983,350 @@ fun TestH2RawStreamBackpressureMultiplexAndValidation(t: ^testing.Test) {
 
 	let srvErr = serverTask.Join()
 	t.Equal(srvErr, "")
+}
+
+// ============================================================================
+// Full-Duplex Concurrent Same-Stream WriteData + ReadData Tests (StdTls & Custom)
+// ============================================================================
+
+fun RunH2RawFullDuplexClient(
+	t: ^testing.Test,
+	clientTr: Transport,
+	label: String,
+	totalBytes: I64,
+	upPayload: List[U8],
+	downSeed: I64,
+	clientDone: Channel[Bool]
+) {
+	defer {
+		_ = clientDone.TrySend(true)
+	}
+	var cSess = match H2RawSession.ClientHandshakeTransport(clientTr) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail(label + ": client handshake failed: " + e.Message())
+			return
+		}
+	}
+	defer {
+		cSess.Close()
+	}
+	var cStream = match cSess.OpenRawStream("POST", "/raw/full-duplex", "duplex.example", [HpackHeader.New("x-duplex-mode", label)]) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail(label + ": OpenRawStream failed: " + e.Message())
+			return
+		}
+	}
+
+	// Start concurrent ReadData coroutine BEFORE/SIMULTANEOUSLY with WriteData on the SAME H2RawStream.
+	// With a single-mutex session, blocking ReadData would deadlock WriteData permanently.
+	let rxReady = Channel[Bool].New(1)
+	let rxHandle = cStream
+	let cliReaderTask = spawn {
+		var rxStream = rxHandle
+		_ = rxReady.TrySend(true)
+		let recv = List[U8].WithCapacity(totalBytes)
+		for {
+			match rxStream.ReadData(16384) {
+				.Ok(chunk) => {
+					if chunk.Len() == 0 {
+						break
+					}
+					recv.AppendAll(chunk)
+				}
+				.Err(e) => return "client ReadData failed: " + e.Message()
+			}
+		}
+		if !VerifyDeterministicPayload(recv, totalBytes, downSeed) {
+			return "client received corrupted download payload (len=" + recv.Len().ToString() + ")"
+		}
+		""
+	}
+
+	_ = rxReady.RecvTimeoutMs(5000)
+
+	let txHandle = cStream
+	let cliWriterTask = spawn {
+		var txStream = txHandle
+		var off: I64 = 0
+		for off < totalBytes {
+			let end = if off + 24576 < totalBytes {
+				off + 24576
+			} else {
+				totalBytes
+			}
+			match txStream.WriteData(upPayload.AsSlice()[off..end], false) {
+				.Ok(_) => {}
+				.Err(e) => return "client WriteData failed: " + e.Message()
+			}
+			off = end
+		}
+		match txStream.SendTrailers([HpackHeader.New("x-client-duplex", "ok")]) {
+			.Ok(_) => ""
+			.Err(e) => "client SendTrailers failed: " + e.Message()
+		}
+	}
+
+	let writeErr = cliWriterTask.Join()
+	let readErr = cliReaderTask.Join()
+	t.Equal(writeErr, "")
+	t.Equal(readErr, "")
+
+	t.Equal(cStream.ResponseStatus(), 200)
+	match FindHeaderValue(cStream.ResponseHeaders(), "x-server-duplex") {
+		.Some(v) => t.Equal(v, label)
+		.None => t.Fail(label + ": missing x-server-duplex response header")
+	}
+	match FindHeaderValue(cStream.Trailers(), "x-server-duplex-trailer") {
+		.Some(v) => t.Equal(v, "ok")
+		.None => t.Fail(label + ": missing x-server-duplex-trailer")
+	}
+	t.Assert(cStream.IsLocalEnded())
+	t.Assert(cStream.IsRemoteEnded())
+
+	let cliStats = cStream.FlowStats()
+	t.Assert(cliStats.connWindowUpdatesRecv >= 6, label + ": expected client connWindowUpdatesRecv >= 6")
+	t.Assert(cliStats.streamWindowUpdatesRecv >= 6, label + ": expected client streamWindowUpdatesRecv >= 6")
+	t.Assert(cliStats.connWindowUpdatesSent >= 6, label + ": expected client connWindowUpdatesSent >= 6")
+	t.Assert(cliStats.streamWindowUpdatesSent >= 6, label + ": expected client streamWindowUpdatesSent >= 6")
+
+	cStream.Close()
+}
+
+fun RunH2RawStreamFullDuplexConcurrent(
+	t: ^testing.Test,
+	clientTr: Transport,
+	serverTr: Transport,
+	label: String,
+	totalBytes: I64
+) {
+	let upSeed: I64 = 41
+	let downSeed: I64 = 97
+	let upPayload = MakeDeterministicPayload(totalBytes, upSeed)
+	let downPayload = MakeDeterministicPayload(totalBytes, downSeed)
+	let clientDone = Channel[Bool].New(1)
+
+	let serverTask = spawn {
+		var sSess = match H2RawSession.ServerHandshakeTransport(serverTr) {
+			.Ok(s) => s
+			.Err(e) => return "server handshake failed: " + e.Message()
+		}
+		defer {
+			sSess.Close()
+		}
+		var stream = match sSess.AcceptRawStream() {
+			.Ok(s) => s
+			.Err(e) => return "AcceptRawStream failed: " + e.Message()
+		}
+		if stream.method != "POST" || stream.path != "/raw/full-duplex" || stream.authority != "duplex.example" {
+			return "unexpected pseudo-headers on server"
+		}
+		match stream.SendResponseHeaders(200, [HpackHeader.New("x-server-duplex", label)], false) {
+			.Ok(_) => {}
+			.Err(e) => return "SendResponseHeaders failed: " + e.Message()
+		}
+
+		// Simultaneously stream >= 256 KiB out via WriteData while reading >= 256 KiB in via ReadData on the SAME stream.
+		let srvTxHandle = stream
+		let srvWriterTask = spawn {
+			var srvTx = srvTxHandle
+			var off: I64 = 0
+			for off < totalBytes {
+				let end = if off + 20480 < totalBytes {
+					off + 20480
+				} else {
+					totalBytes
+				}
+				match srvTx.WriteData(downPayload.AsSlice()[off..end], false) {
+					.Ok(_) => {}
+					.Err(e) => return "server WriteData failed: " + e.Message()
+				}
+				off = end
+			}
+			match srvTx.SendTrailers([HpackHeader.New("x-server-duplex-trailer", "ok")]) {
+				.Ok(_) => ""
+				.Err(e) => "server SendTrailers failed: " + e.Message()
+			}
+		}
+
+		let srvRxHandle = stream
+		let srvReaderTask = spawn {
+			var srvRx = srvRxHandle
+			let received = List[U8].WithCapacity(totalBytes)
+			for {
+				match srvRx.ReadData(16384) {
+					.Ok(chunk) => {
+						if chunk.Len() == 0 {
+							break
+						}
+						received.AppendAll(chunk)
+					}
+					.Err(e) => return "server ReadData failed: " + e.Message()
+				}
+			}
+			if !VerifyDeterministicPayload(received, totalBytes, upSeed) {
+				return "server received corrupted upload payload (len=" + received.Len().ToString() + ")"
+			}
+			""
+		}
+
+		let srvWriteErr = srvWriterTask.Join()
+		let srvReadErr = srvReaderTask.Join()
+		if srvWriteErr != "" {
+			return srvWriteErr
+		}
+		if srvReadErr != "" {
+			return srvReadErr
+		}
+		match FindHeaderValue(stream.Trailers(), "x-client-duplex") {
+			.Some(v) => {
+				if v != "ok" {
+					return "unexpected client trailer: " + v
+				}
+			}
+			.None => return "missing x-client-duplex trailer"
+		}
+		let srvStats = stream.FlowStats()
+		if srvStats.connWindowUpdatesSent < 6 || srvStats.streamWindowUpdatesSent < 6 ||
+				srvStats.connWindowUpdatesRecv < 6 || srvStats.streamWindowUpdatesRecv < 6 {
+			return "expected >=6 server bidirectional WINDOW_UPDATEs, got sent=(" +
+				srvStats.connWindowUpdatesSent.ToString() + "," +
+				srvStats.streamWindowUpdatesSent.ToString() + ") recv=(" +
+				srvStats.connWindowUpdatesRecv.ToString() + "," +
+				srvStats.streamWindowUpdatesRecv.ToString() + ")"
+		}
+		// Windows-safe teardown: wait for client to finish reading & closing before closing server session.
+		_ = clientDone.RecvTimeoutMs(15000)
+		stream.Close()
+		""
+	}
+
+	RunH2RawFullDuplexClient(t, clientTr, label, totalBytes, upPayload, downSeed, clientDone)
+	let srvErr = serverTask.Join()
+	t.Equal(srvErr, "")
+}
+
+@Test
+fun TestH2RawStreamStdTlsFullDuplexConcurrent(t: ^testing.Test) {
+	let cfgs = match MakeStdTlsConfigs(["h2"]) {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	let srvCfg = cfgs.0
+	let cliCfg = cfgs.1
+	var listener = match net.TcpListener.Listen(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0u16)) {
+		.Ok(l) => l
+		.Err(e) => {
+			t.Fail("listen failed: " + e.ToString())
+			return
+		}
+	}
+	defer {
+		listener.Close()
+	}
+	let port = listener.Port() as I64
+	let srvAccept = spawn {
+		let tcp = match listener.Accept() {
+			.Ok(s) => s
+			.Err(e) => return .Err(e)
+		}
+		AcceptStdTlsTransport(tcp, srvCfg, "h2")
+	}
+	let cliTr = match ConnectStdTlsTransport("127.0.0.1", port, cliCfg, "h2") {
+		.Ok(tr) => tr
+		.Err(e) => {
+			t.Fail("StdTls client connect failed: " + e.ToString())
+			return
+		}
+	}
+	let srvTr = match srvAccept.Join() {
+		.Ok(tr) => tr
+		.Err(e) => {
+			t.Fail("StdTls server accept failed: " + e.ToString())
+			return
+		}
+	}
+	// 512 KiB simultaneous full-duplex each way (>= 256 KiB, forcing >= 6 WINDOW_UPDATE round-trips both ways).
+	RunH2RawStreamFullDuplexConcurrent(t, cliTr, srvTr, "stdtls-duplex", 512 * 1024)
+}
+
+@Test
+fun TestH2RawStreamCustomFullDuplexConcurrent(t: ^testing.Test) {
+	var srvCfg = match tls.TlsServerConfig.SelfSignedEd25519("localhost", ["localhost"], ["127.0.0.1"]) {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail("self-signed config failed: " + e)
+			return
+		}
+	}
+	srvCfg.alpnProtocols = ["h2"]
+	let certPem = tls.EncodePemBlock("CERTIFICATE", srvCfg.certChainDer[0])
+
+	var listener = match net.TcpListener.Listen(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0u16)) {
+		.Ok(l) => l
+		.Err(e) => {
+			t.Fail("listen failed: " + e.ToString())
+			return
+		}
+	}
+	defer {
+		listener.Close()
+	}
+	let port = listener.Port()
+	let srvHooks = Mutex[CustomHookCounters].New(CustomHookCounters{ lastReadTimeoutMs: 0; lastWriteTimeoutMs: 0; closeCalls: 0 })
+	let cliHooks = Mutex[CustomHookCounters].New(CustomHookCounters{ lastReadTimeoutMs: 0; lastWriteTimeoutMs: 0; closeCalls: 0 })
+
+	let srvAccept = spawn {
+		let tcp = match listener.Accept() {
+			.Ok(s) => s
+			.Err(e) => {
+				let errRes: Transport ! String = .Err(e.ToString())
+				return errRes
+			}
+		}
+		let out: Transport ! String = match tls.TlsServer.Accept(tcp, srvCfg) {
+			.Ok(s) => .Ok(WrapCommunityTlsAsCustomTransport(s, srvHooks))
+			.Err(e) => .Err(e)
+		}
+		out
+	}
+	let cliTcp = match net.TcpStream.Connect(net.SocketAddr.New(net.IpAddr.LocalhostV4(), port)) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail("connect failed: " + e.ToString())
+			return
+		}
+	}
+	var cliCfg = tls.TlsClientConfig.Default()
+	cliCfg.serverName = "localhost"
+	cliCfg.alpnProtocols = ["h2"]
+	match cliCfg.AddRootCaPem(certPem) {
+		.Ok(_) => {}
+		.Err(e) => {
+			t.Fail("AddRootCaPem failed: " + e)
+			return
+		}
+	}
+	let cliTls = match tls.TlsClient.Handshake(cliTcp, "localhost", cliCfg) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail("community TLS handshake failed: " + e)
+			return
+		}
+	}
+	let cliTr = WrapCommunityTlsAsCustomTransport(cliTls, cliHooks)
+	let srvTr = match srvAccept.Join() {
+		.Ok(tr) => tr
+		.Err(e) => {
+			t.Fail("community TLS accept failed: " + e)
+			return
+		}
+	}
+	RunH2RawStreamFullDuplexConcurrent(t, cliTr, srvTr, "custom-duplex", 512 * 1024)
+	t.Assert(cliHooks.With((h) => (*h).closeCalls) >= 1)
+	t.Assert(srvHooks.With((h) => (*h).closeCalls) >= 1)
 }

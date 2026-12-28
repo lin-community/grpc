@@ -17,6 +17,10 @@ import tls
 
 /// Pluggable closure-based transport adapter for HTTP/2 and gRPC (e.g., uTLS/REALITY
 /// community TLS streams, hijacked `smart-socket` connections, or custom tunnels).
+///
+/// When used with `H2RawSession`, `readInto` and `writeAll`/`close` are called concurrently
+/// for full-duplex operation; implementations must not hold one shared mutex across blocking
+/// `readInto` and `writeAll`/`close`.
 pub struct H2CustomTransport {
 	pub readInto: (List[U8], I64) -> I64 ! io.IoError
 	pub writeAll: (Slice[U8]) -> Unit ! io.IoError
