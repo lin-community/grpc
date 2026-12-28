@@ -48,10 +48,20 @@ pub struct GrpcFrame {
 
 /// Encodes a single gRPC Length-Prefixed-Message (`compressedFlag: U8` + `4-byte BE length` + `payload`).
 pub fun EncodeGrpcFrame(compressed: Bool, payload: List[U8]) -> List[U8] {
-	let out: List[U8] = List[U8].WithCapacity(GRPC_FRAME_HEADER_LEN + payload.Len())
-	out.Push(if compressed { 1u8 } else { 0u8 })
-	AppendU32BE(out, payload.Len() as U32)
-	AppendBytesRange(out, payload, 0, payload.Len())
+	let n = payload.Len()
+	let lenU32 = n as U32
+	let hdr: Array[U8, 5] = [
+		if compressed { 1u8 } else { 0u8 },
+		((lenU32 >> 24u32) & 0xFFu32) as U8,
+		((lenU32 >> 16u32) & 0xFFu32) as U8,
+		((lenU32 >> 8u32) & 0xFFu32) as U8,
+		(lenU32 & 0xFFu32) as U8,
+	]
+	let out: List[U8] = List[U8].WithCapacity(GRPC_FRAME_HEADER_LEN + n)
+	out.AppendSlice(hdr.AsSlice())
+	if n > 0 {
+		out.AppendSlice(payload.AsSlice())
+	}
 	out
 }
 
@@ -83,7 +93,7 @@ pub fun EncodeGrpcMessages(messages: List[List[U8]]) -> List[U8] {
 /// Decodes one 5-byte length-prefixed gRPC frame starting at `data[offset]`, enforcing `maxMessageSize`.
 /// Returns `(frame, nextOffset)`.
 pub fun DecodeGrpcFrameAt(data: List[U8], offset: I64, maxMessageSize: I64) -> struct(GrpcFrame, I64) ! GrpcError {
-	if offset + GRPC_FRAME_HEADER_LEN > data.Len() {
+	if offset < 0 || offset > data.Len() || data.Len() - offset < GRPC_FRAME_HEADER_LEN {
 		return .Err(GrpcError.Internal("truncated gRPC 5-byte message header"))
 	}
 	let flag = data[offset]
@@ -100,10 +110,10 @@ pub fun DecodeGrpcFrameAt(data: List[U8], offset: I64, maxMessageSize: I64) -> s
 		return .Err(GrpcError.ResourceExhausted("gRPC message size " + msgLen.ToString() + " exceeds limit " + limit.ToString()))
 	}
 	let bodyStart = offset + GRPC_FRAME_HEADER_LEN
-	let bodyEnd = bodyStart + msgLen
-	if bodyEnd > data.Len() {
+	if msgLen > data.Len() - bodyStart {
 		return .Err(GrpcError.Internal("truncated gRPC message body"))
 	}
+	let bodyEnd = bodyStart + msgLen
 	let payload = SliceListU8(data, bodyStart, bodyEnd)
 	.Ok(.(GrpcFrame{ compressed: flag == 1u8; data: payload }, bodyEnd))
 }

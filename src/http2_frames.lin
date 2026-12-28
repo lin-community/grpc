@@ -4,12 +4,17 @@ pub fun EncodeH2Frame(frame: H2Frame) -> List[U8] ! H2Error {
 	if n > H2_MAX_ALLOWED_FRAME_SIZE {
 		return .Err(.FrameSizeError("payload exceeds 24-bit frame length limit"))
 	}
+	let sid = frame.streamId & 0x7FFFFFFFu32
+	let hdr: Array[U8, 9] = [
+		((n >> 16) & 0xFF) as U8, ((n >> 8) & 0xFF) as U8, (n & 0xFF) as U8, frame.frameType.ToU8(),
+		frame.flags, ((sid >> 24u32) & 0xFFu32) as U8, ((sid >> 16u32) & 0xFFu32) as U8,
+		((sid >> 8u32) & 0xFFu32) as U8, (sid & 0xFFu32) as U8,
+	]
 	let out: List[U8] = List[U8].WithCapacity(H2_FRAME_HEADER_LEN + n)
-	AppendU24BE(out, n)
-	out.Push(frame.frameType.ToU8())
-	out.Push(frame.flags)
-	AppendU32BE(out, frame.streamId & 0x7FFFFFFFu32)
-	AppendBytesRange(out, frame.payload, 0, n)
+	out.AppendSlice(hdr.AsSlice())
+	if n > 0 {
+		out.AppendSlice(frame.payload.AsSlice())
+	}
 	.Ok(out)
 }
 
@@ -32,10 +37,10 @@ pub fun DecodeH2FrameAt(data: List[U8], offset: I64, maxFrameSize: I64) -> struc
 	if payloadLen > limit {
 		return .Err(.FrameSizeError("frame payload " + payloadLen.ToString() + " exceeds max " + limit.ToString()))
 	}
-	let totalLen = H2_FRAME_HEADER_LEN + payloadLen
-	if avail < totalLen {
+	if avail - H2_FRAME_HEADER_LEN < payloadLen {
 		return .Err(.UnexpectedEof)
 	}
+	let totalLen = H2_FRAME_HEADER_LEN + payloadLen
 	let frameType = H2FrameType.FromU8(data[offset + 3])
 	let flags = data[offset + 4]
 	let streamId = ReadU32BE(data, offset + 5) & 0x7FFFFFFFu32
@@ -70,7 +75,7 @@ pub fun ExtractDataPayload(frame: H2Frame) -> List[U8] ! H2Error {
 		return .Err(.ProtocolError("PADDED DATA frame missing pad length"))
 	}
 	let padLen = frame.payload[0] as I64
-	if 1 + padLen > frame.payload.Len() {
+	if frame.payload.Len() - 1 < padLen {
 		return .Err(.ProtocolError("DATA pad length exceeds payload length"))
 	}
 	.Ok(SliceListU8(frame.payload, 1, frame.payload.Len() - padLen))
@@ -92,7 +97,7 @@ pub fun ExtractHeaderBlockFragment(frame: H2Frame) -> List[U8] ! H2Error {
 		start += 1
 	}
 	if frame.HasFlag(H2_FLAG_PRIORITY) {
-		if start + 5 > total {
+		if total - start < 5 {
 			return .Err(.FrameSizeError("PRIORITY HEADERS frame missing 5-byte priority section"))
 		}
 		// RFC 9113 §5.3.1: stream cannot depend on itself.
@@ -102,7 +107,7 @@ pub fun ExtractHeaderBlockFragment(frame: H2Frame) -> List[U8] ! H2Error {
 		}
 		start += 5
 	}
-	if start + padLen > total {
+	if total - start < padLen {
 		return .Err(.ProtocolError("HEADERS pad length exceeds remaining payload"))
 	}
 	.Ok(SliceListU8(frame.payload, start, total - padLen))

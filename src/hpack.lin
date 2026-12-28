@@ -207,22 +207,245 @@ pub fun StaticTableGet(index: I64) -> ?HpackHeader {
 }
 
 /// Searches the static table for `(name, value)`, returning `(index, exactNameAndValueMatch)`.
-/// Returns `(0, false)` if not present. Performs no `HpackHeader` allocations.
+/// Returns `(0, false)` if not present. Performs O(1) length-dispatched lookup with zero allocations.
 pub fun StaticTableSearch(name: String, value: String) -> struct(I64, Bool) {
-	var nameIdx: I64 = 0
-	var i: I64 = 1
-	for i <= HPACK_STATIC_TABLE_LEN {
-		if StaticTableName(i) == name {
-			if StaticTableValue(i) == value {
-				return .(i, true)
+	let n = name.Len()
+	let emptyVal = value.Len() == 0
+	match n {
+		3 => {
+			if name == "age" {
+				return .(21, emptyVal)
 			}
-			if nameIdx == 0 {
-				nameIdx = i
+			if name == "via" {
+				return .(60, emptyVal)
 			}
 		}
-		i += 1
+		4 => {
+			if name == "date" {
+				return .(33, emptyVal)
+			}
+			if name == "etag" {
+				return .(34, emptyVal)
+			}
+			if name == "from" {
+				return .(37, emptyVal)
+			}
+			if name == "host" {
+				return .(38, emptyVal)
+			}
+			if name == "link" {
+				return .(45, emptyVal)
+			}
+			if name == "vary" {
+				return .(59, emptyVal)
+			}
+		}
+		5 => {
+			if name == ":path" {
+				if value == "/" {
+					return .(4, true)
+				}
+				if value == "/index.html" {
+					return .(5, true)
+				}
+				return .(4, false)
+			}
+			if name == "allow" {
+				return .(22, emptyVal)
+			}
+			if name == "range" {
+				return .(50, emptyVal)
+			}
+		}
+		6 => {
+			if name == "accept" {
+				return .(19, emptyVal)
+			}
+			if name == "cookie" {
+				return .(32, emptyVal)
+			}
+			if name == "expect" {
+				return .(35, emptyVal)
+			}
+			if name == "server" {
+				return .(54, emptyVal)
+			}
+		}
+		7 => {
+			if name == ":method" {
+				if value == "GET" {
+					return .(2, true)
+				}
+				if value == "POST" {
+					return .(3, true)
+				}
+				return .(2, false)
+			}
+			if name == ":scheme" {
+				if value == "http" {
+					return .(6, true)
+				}
+				if value == "https" {
+					return .(7, true)
+				}
+				return .(6, false)
+			}
+			if name == ":status" {
+				if value == "200" {
+					return .(8, true)
+				}
+				if value == "204" {
+					return .(9, true)
+				}
+				if value == "206" {
+					return .(10, true)
+				}
+				if value == "304" {
+					return .(11, true)
+				}
+				if value == "400" {
+					return .(12, true)
+				}
+				if value == "404" {
+					return .(13, true)
+				}
+				if value == "500" {
+					return .(14, true)
+				}
+				return .(8, false)
+			}
+			if name == "expires" {
+				return .(36, emptyVal)
+			}
+			if name == "referer" {
+				return .(51, emptyVal)
+			}
+			if name == "refresh" {
+				return .(52, emptyVal)
+			}
+		}
+		8 => {
+			if name == "if-match" {
+				return .(39, emptyVal)
+			}
+			if name == "if-range" {
+				return .(42, emptyVal)
+			}
+			if name == "location" {
+				return .(46, emptyVal)
+			}
+		}
+		10 => {
+			if name == ":authority" {
+				return .(1, emptyVal)
+			}
+			if name == "set-cookie" {
+				return .(55, emptyVal)
+			}
+			if name == "user-agent" {
+				return .(58, emptyVal)
+			}
+		}
+		11 => {
+			if name == "retry-after" {
+				return .(53, emptyVal)
+			}
+		}
+		12 => {
+			if name == "content-type" {
+				return .(31, emptyVal)
+			}
+			if name == "max-forwards" {
+				return .(47, emptyVal)
+			}
+		}
+		13 => {
+			if name == "accept-ranges" {
+				return .(18, emptyVal)
+			}
+			if name == "authorization" {
+				return .(23, emptyVal)
+			}
+			if name == "cache-control" {
+				return .(24, emptyVal)
+			}
+			if name == "content-range" {
+				return .(30, emptyVal)
+			}
+			if name == "if-none-match" {
+				return .(41, emptyVal)
+			}
+			if name == "last-modified" {
+				return .(44, emptyVal)
+			}
+		}
+		14 => {
+			if name == "accept-charset" {
+				return .(15, emptyVal)
+			}
+			if name == "content-length" {
+				return .(28, emptyVal)
+			}
+		}
+		15 => {
+			if name == "accept-encoding" {
+				return .(16, value == "gzip, deflate")
+			}
+			if name == "accept-language" {
+				return .(17, emptyVal)
+			}
+		}
+		16 => {
+			if name == "content-encoding" {
+				return .(26, emptyVal)
+			}
+			if name == "content-language" {
+				return .(27, emptyVal)
+			}
+			if name == "content-location" {
+				return .(29, emptyVal)
+			}
+			if name == "www-authenticate" {
+				return .(61, emptyVal)
+			}
+		}
+		17 => {
+			if name == "if-modified-since" {
+				return .(40, emptyVal)
+			}
+			if name == "transfer-encoding" {
+				return .(57, emptyVal)
+			}
+		}
+		18 => {
+			if name == "proxy-authenticate" {
+				return .(48, emptyVal)
+			}
+		}
+		19 => {
+			if name == "content-disposition" {
+				return .(25, emptyVal)
+			}
+			if name == "if-unmodified-since" {
+				return .(43, emptyVal)
+			}
+			if name == "proxy-authorization" {
+				return .(49, emptyVal)
+			}
+		}
+		25 => {
+			if name == "strict-transport-security" {
+				return .(56, emptyVal)
+			}
+		}
+		27 => {
+			if name == "access-control-allow-origin" {
+				return .(20, emptyVal)
+			}
+		}
+		_ => {}
 	}
-	.(nameIdx, false)
+	.(0, false)
 }
 
 // ============================================================================
@@ -350,41 +573,36 @@ fun MakeHuffmanLens() -> List[I64] {
 	l
 }
 
-struct HuffmanNode {
+// Packed Huffman trie & 10-bit root lookup encodings:
+// - `root` (1024 entries):
+//   - bit 31 (`0x80000000`): leaf symbol -> `bits = (e >> 8) & 0xFF`, `sym = e & 0xFF`
+//   - bit 30 (`0x40000000`): internal continuation at depth 10 -> `node = e & 0xFFFF`
+//   - `0`: invalid / EOS
+// - `trie` (<= 512 nodes):
+//   - bit 31 (`0x80000000`): leaf symbol -> `sym = e & 0xFF`
+//   - otherwise: `left = (e & 0xFFFF) - 1`, `right = ((e >> 16) & 0x7FFF) - 1` (`-1` = invalid/EOS)
+const HUFF_LEAF_BIT: U32 = 0x80000000u32
+const HUFF_CONT_BIT: U32 = 0x40000000u32
+
+struct HuffmanBuildNode {
 	left: I64
 	right: I64
 	sym: I64
 }
 
-struct HuffDecodeEntry {
-	sym: I64
-	bits: I64
-	node: I64
-}
-
 struct HuffmanCodec {
 	codes: List[U32]
 	lens: List[I64]
-	trie: List[HuffmanNode]
-	root: List[HuffDecodeEntry]
-}
-
-fun LowBitMask(bits: I64) -> U64 {
-	if bits <= 0 {
-		return 0u64
-	}
-	if bits >= 64 {
-		return 0xFFFFFFFFFFFFFFFFu64
-	}
-	(1u64 << (bits as U64)) - 1u64
+	trie: List[U32]
+	root: List[U32]
 }
 
 def HuffmanCodec {
 	fun New() -> HuffmanCodec {
 		let codes = MakeHuffmanCodes()
 		let lens = MakeHuffmanLens()
-		let trie: List[HuffmanNode] = []
-		trie.Push(HuffmanNode{ left: -1; right: -1; sym: -1 })
+		let build: List[HuffmanBuildNode] = []
+		build.Push(HuffmanBuildNode{ left: -1; right: -1; sym: -1 })
 		var sym: I64 = 0
 		for sym < 256 {
 			let code = codes[sym] as U64
@@ -394,67 +612,78 @@ def HuffmanCodec {
 			for b >= 0 {
 				let bit = (code >> (b as U64)) & 1u64
 				if bit == 0u64 {
-					var nxt = trie[nodeIdx].left
+					var nxt = build[nodeIdx].left
 					if nxt == -1 {
-						nxt = trie.Len()
-						trie.Push(HuffmanNode{ left: -1; right: -1; sym: -1 })
-						let cur = trie[nodeIdx]
-						trie[nodeIdx] = HuffmanNode{ left: nxt; right: cur.right; sym: cur.sym }
+						nxt = build.Len()
+						build.Push(HuffmanBuildNode{ left: -1; right: -1; sym: -1 })
+						let cur = build[nodeIdx]
+						build[nodeIdx] = HuffmanBuildNode{ left: nxt; right: cur.right; sym: cur.sym }
 					}
 					nodeIdx = nxt
 				} else {
-					var nxt = trie[nodeIdx].right
+					var nxt = build[nodeIdx].right
 					if nxt == -1 {
-						nxt = trie.Len()
-						trie.Push(HuffmanNode{ left: -1; right: -1; sym: -1 })
-						let cur = trie[nodeIdx]
-						trie[nodeIdx] = HuffmanNode{ left: cur.left; right: nxt; sym: cur.sym }
+						nxt = build.Len()
+						build.Push(HuffmanBuildNode{ left: -1; right: -1; sym: -1 })
+						let cur = build[nodeIdx]
+						build[nodeIdx] = HuffmanBuildNode{ left: cur.left; right: nxt; sym: cur.sym }
 					}
 					nodeIdx = nxt
 				}
 				b -= 1
 			}
-			let leaf = trie[nodeIdx]
-			trie[nodeIdx] = HuffmanNode{ left: leaf.left; right: leaf.right; sym: sym }
+			let leaf = build[nodeIdx]
+			build[nodeIdx] = HuffmanBuildNode{ left: leaf.left; right: leaf.right; sym: sym }
 			sym += 1
 		}
-		// Build 256-entry first-byte lookup table: complete symbols <= 8 bits resolve in one lookup;
-		// prefixes requiring > 8 bits transition to the trie node at depth 8 (-1); invalid = -2.
-		let root: List[HuffDecodeEntry] = []
+
+		// Pack trie into compact U32 table (~2 KB total).
+		let trie: List[U32] = List[U32].WithCapacity(build.Len())
+		var ti: I64 = 0
+		for ti < build.Len() {
+			let bn = build[ti]
+			if bn.sym >= 0 {
+				trie.Push(HUFF_LEAF_BIT | (bn.sym as U32))
+			} else {
+				let lEnc = (bn.left + 1) as U32
+				let rEnc = (bn.right + 1) as U32
+				trie.Push(lEnc | (rEnc << 16u32))
+			}
+			ti += 1
+		}
+
+		// Build 4096-entry 12-bit root lookup table (16 KB, L1-resident):
+		// symbols <= 12 bits resolve in a single lookup; > 12 bits transition directly to depth-12 node.
+		let root: List[U32] = List[U32].WithCapacity(4096)
 		var w: I64 = 0
-		for w < 256 {
-			var node = 0
+		for w < 4096 {
+			var node: I64 = 0
 			var depth: I64 = 0
-			var entrySym: I64 = -2
-			var entryBits: I64 = 0
-			var entryNode: I64 = -1
-			var b = 7
+			var packed: U32 = 0u32
+			var b: I64 = 11
 			for b >= 0 {
 				let bit = (w >> b) & 1
 				node = if bit == 0 {
-					trie[node].left
+					build[node].left
 				} else {
-					trie[node].right
+					build[node].right
 				}
 				depth += 1
 				if node < 0 {
-					entrySym = -2
+					packed = 0u32
 					break
 				}
-				let s = trie[node].sym
+				let s = build[node].sym
 				if s >= 0 {
-					entrySym = s
-					entryBits = depth
+					packed = HUFF_LEAF_BIT | ((depth as U32) << 8u32) | (s as U32)
 					break
 				}
-				if depth == 8 {
-					entrySym = -1
-					entryBits = 8
-					entryNode = node
+				if depth == 12 {
+					packed = HUFF_CONT_BIT | (node as U32)
 				}
 				b -= 1
 			}
-			root.Push(HuffDecodeEntry{ sym: entrySym; bits: entryBits; node: entryNode })
+			root.Push(packed)
 			w += 1
 		}
 		HuffmanCodec{
@@ -465,140 +694,246 @@ def HuffmanCodec {
 		}
 	}
 
-	/// Returns the Huffman-encoded byte length of `s` without allocating an intermediate byte list.
-	fun EncodedStringLen(self, s: String) -> I64 {
+	/// Returns the Huffman-encoded byte length of `src` using a single pinned pass.
+	fun EncodedSliceLen(self, src: Slice[U8]) -> I64 {
+		let n = src.Len()
+		if n == 0 {
+			return 0
+		}
+		let lens = self.lens
 		var totalBits: I64 = 0
-		var i: I64 = 0
-		for i < s.Len() {
-			totalBits += self.lens[s.ByteAt(i) as I64]
-			i += 1
+		fixed (src, lens) {
+			// SAFETY: `src` has length `n`; every `U8` byte value is in `0..255` and `lens.Len() == 256`.
+			unsafe {
+				let sp = src.AsPtr()
+				let lp = lens.AsPtr()
+				var i: I64 = 0
+				for i < n {
+					totalBits += lp[sp[i] as I64]
+					i += 1
+				}
+			}
 		}
 		(totalBits + 7) / 8
+	}
+
+	/// Returns the Huffman-encoded byte length of `s` without allocating an intermediate byte list.
+	fun EncodedStringLen(self, s: String) -> I64 {
+		self.EncodedSliceLen(s.Bytes())
+	}
+
+	/// Appends Huffman-encoded bytes of `src` directly into `out` (single pinned pass, zero intermediate alloc).
+	fun EncodeSliceInto(self, out: List[U8], src: Slice[U8], encLen: I64) {
+		let n = src.Len()
+		if n == 0 || encLen <= 0 {
+			return
+		}
+		out.Reserve(encLen)
+		let startLen = out.Len()
+		let codes = self.codes
+		let lens = self.lens
+		var written: I64 = 0
+		fixed (src, codes, lens, out) {
+			// SAFETY: `out` has capacity >= `startLen + encLen`; `encLen == (totalBits + 7) / 8`
+			// guarantees `written == encLen`, and every `U8` index is in `0..255` for `codes`/`lens`.
+			unsafe {
+				let sp = src.AsPtr()
+				let cp = codes.AsPtr()
+				let lp = lens.AsPtr()
+				let op = out.AsPtr() + startLen
+				var acc: U64 = 0u64
+				var accBits: I64 = 0
+				var i: I64 = 0
+				for i < n {
+					let idx = sp[i] as I64
+					let code = cp[idx] as U64
+					let nbits = lp[idx]
+					acc = (acc << (nbits as U64)) | code
+					accBits += nbits
+					if accBits >= 32 {
+						accBits -= 32
+						let w32 = (acc >> (accBits as U64)) & 0xFFFFFFFFu64
+						op[written] = ((w32 >> 24u64) & 0xFFu64) as U8
+						op[written + 1] = ((w32 >> 16u64) & 0xFFu64) as U8
+						op[written + 2] = ((w32 >> 8u64) & 0xFFu64) as U8
+						op[written + 3] = (w32 & 0xFFu64) as U8
+						written += 4
+					}
+					i += 1
+				}
+				for accBits >= 8 {
+					accBits -= 8
+					op[written] = ((acc >> (accBits as U64)) & 0xFFu64) as U8
+					written += 1
+				}
+				if accBits > 0 {
+					let padBits = 8 - accBits
+					let padMask = (1u64 << (padBits as U64)) - 1u64
+					op[written] = (((acc << (padBits as U64)) | padMask) & 0xFFu64) as U8
+					written += 1
+				}
+				out.SetLen(startLen + written)
+			}
+		}
 	}
 
 	/// Appends Huffman-encoded bytes of `s` directly into `out` (no intermediate buffer allocation).
 	fun EncodeStringBytesInto(self, out: List[U8], s: String) {
-		var acc: U64 = 0u64
-		var accBits: I64 = 0
-		var i: I64 = 0
-		for i < s.Len() {
-			let idx = s.ByteAt(i) as I64
-			let code = self.codes[idx] as U64
-			let nbits = self.lens[idx]
-			acc = (acc << (nbits as U64)) | code
-			accBits += nbits
-			for accBits >= 8 {
-				accBits -= 8
-				out.Push(((acc >> (accBits as U64)) & 0xFFu64) as U8)
-			}
-			i += 1
-		}
-		if accBits > 0 {
-			let padBits = 8 - accBits
-			let padMask = (1u64 << (padBits as U64)) - 1u64
-			out.Push((((acc << (padBits as U64)) | padMask) & 0xFFu64) as U8)
-		}
+		let bs = s.Bytes()
+		self.EncodeSliceInto(out, bs, self.EncodedSliceLen(bs))
 	}
 
 	fun EncodedLen(self, data: List[U8]) -> I64 {
-		var totalBits: I64 = 0
-		var i: I64 = 0
-		for i < data.Len() {
-			totalBits += self.lens[data[i] as I64]
-			i += 1
-		}
-		(totalBits + 7) / 8
+		self.EncodedSliceLen(data.AsSlice())
 	}
 
 	fun EncodeBytes(self, data: List[U8]) -> List[U8] {
-		let out: List[U8] = List[U8].WithCapacity(self.EncodedLen(data))
-		var acc: U64 = 0u64
-		var accBits: I64 = 0
-		var i: I64 = 0
-		for i < data.Len() {
-			let idx = data[i] as I64
-			let code = self.codes[idx] as U64
-			let nbits = self.lens[idx]
-			acc = (acc << (nbits as U64)) | code
-			accBits += nbits
-			for accBits >= 8 {
-				accBits -= 8
-				out.Push(((acc >> (accBits as U64)) & 0xFFu64) as U8)
-			}
-			i += 1
-		}
-		if accBits > 0 {
-			let padBits = 8 - accBits
-			let padMask = (1u64 << (padBits as U64)) - 1u64
-			out.Push((((acc << (padBits as U64)) | padMask) & 0xFFu64) as U8)
-		}
+		let bs = data.AsSlice()
+		let encLen = self.EncodedSliceLen(bs)
+		let out: List[U8] = List[U8].WithCapacity(encLen)
+		self.EncodeSliceInto(out, bs, encLen)
 		out
 	}
 
 	fun DecodeRange(self, data: List[U8], start: I64, end: I64) -> List[U8] ! HpackError {
-		let cap = if end > start { (end - start) * 2 } else { 0 }
-		let out: List[U8] = List[U8].WithCapacity(cap)
-		var pos = start
-		var bitBuf: U64 = 0u64
-		var bitCount: I64 = 0
-		var nodeIdx: I64 = 0
-		var bitsSinceRoot: I64 = 0
-		var allOnesSinceRoot = true
-		for {
-			for bitCount <= 56 && pos < end {
-				bitBuf = (bitBuf << (8 as U64)) | (data[pos] as U64)
-				bitCount += 8
-				pos += 1
-			}
-			if bitCount == 0 {
-				break
-			}
-			if nodeIdx == 0 && bitCount >= 8 {
-				let w = ((bitBuf >> ((bitCount - 8) as U64)) & 0xFFu64) as I64
-				let ent = self.root[w]
-				if ent.sym >= 0 {
-					bitCount -= ent.bits
-					bitBuf = bitBuf & LowBitMask(bitCount)
-					out.Push(ent.sym as U8)
-					bitsSinceRoot = 0
-					allOnesSinceRoot = true
-					continue
-				} else if ent.sym == -1 {
-					bitCount -= 8
-					bitBuf = bitBuf & LowBitMask(bitCount)
-					nodeIdx = ent.node
-					bitsSinceRoot = 8
-					allOnesSinceRoot = w == 255
-					continue
-				} else {
-					return .Err(.InvalidHuffmanEos)
+		if start < 0 || end < start || end > data.Len() {
+			return .Err(.UnexpectedEof)
+		}
+		let inLen = end - start
+		if inLen == 0 {
+			return .Ok([])
+		}
+		// Shortest RFC 7541 Huffman code is 5 bits, so decoded output is strictly <= (8 * inLen) / 5 bytes.
+		let maxOut = inLen / 5 * 8 + inLen % 5 * 8 / 5
+		let out: List[U8] = List[U8].WithCapacity(maxOut)
+		let root = self.root
+		let trie = self.trie
+		let trieLen = trie.Len()
+		var errCode: I64 = 0 // 0 = ok, 1 = InvalidHuffmanEos, 2 = InvalidHuffmanPadding
+		fixed (data, root, trie, out) {
+			// SAFETY: `0 <= start <= end <= data.Len()`, `root.Len() == 4096` (indexed by 12-bit `w`),
+			// `trie` indices come from validated table construction (`< trieLen`), and `outLen < maxOut`
+			// is checked before every write to `op[outLen]`.
+			unsafe {
+				let dp = data.AsPtr()
+				let rp = root.AsPtr()
+				let tp = trie.AsPtr()
+				let op = out.AsPtr()
+				var pos = start
+				var outLen: I64 = 0
+				// Top-aligned 64-bit bit buffer: valid bits occupy `[63 .. 64 - bitCount)`.
+				var bitBuf: U64 = 0u64
+				var bitCount: I64 = 0
+				var nodeIdx: I64 = 0
+				var bitsSinceRoot: I64 = 0
+				var allOnesSinceRoot = true
+
+				for {
+					for bitCount <= 32 && end - pos >= 4 {
+						let w32 = ((dp[pos] as U64) << 24u64) | ((dp[pos + 1] as U64) << 16u64) |
+							((dp[pos + 2] as U64) << 8u64) | (dp[pos + 3] as U64)
+						bitBuf = bitBuf | (w32 << ((32 - bitCount) as U64))
+						bitCount += 32
+						pos += 4
+					}
+					for bitCount <= 56 && pos < end {
+						bitBuf = bitBuf | ((dp[pos] as U64) << ((56 - bitCount) as U64))
+						bitCount += 8
+						pos += 1
+					}
+					if bitCount == 0 {
+						break
+					}
+					// Fast path: resolve 5..12-bit symbols in a single 12-bit root table lookup.
+					if nodeIdx == 0 && bitCount >= 12 {
+						for bitCount >= 12 {
+							let w = (bitBuf >> 52u64) as I64
+							let ent = rp[w]
+							if (ent & HUFF_LEAF_BIT) != 0u32 {
+								if outLen >= maxOut {
+									errCode = 1
+									break
+								}
+								op[outLen] = (ent & 0xFFu32) as U8
+								outLen += 1
+								let nbits = ((ent >> 8u32) & 0xFFu32) as I64
+								bitBuf = bitBuf << (nbits as U64)
+								bitCount -= nbits
+							} else if (ent & HUFF_CONT_BIT) != 0u32 {
+								nodeIdx = (ent & 0xFFFFu32) as I64
+								bitBuf = bitBuf << 12u64
+								bitCount -= 12
+								bitsSinceRoot = 12
+								allOnesSinceRoot = w == 4095
+								break
+							} else {
+								errCode = 1
+								break
+							}
+						}
+						if errCode != 0 {
+							break
+						}
+						if nodeIdx == 0 {
+							continue
+						}
+					}
+					// Continuation (>12-bit symbol) or end-of-stream tail (<12 bits remaining).
+					for bitCount > 0 {
+						let bit = bitBuf >> 63u64
+						bitBuf = bitBuf << 1u64
+						bitCount -= 1
+						bitsSinceRoot += 1
+						if bit == 0u64 {
+							allOnesSinceRoot = false
+						}
+						let tv = tp[nodeIdx]
+						let nxt = if bit == 0u64 {
+							(tv & 0xFFFFu32) as I64 - 1
+						} else {
+							((tv >> 16u32) & 0x7FFFu32) as I64 - 1
+						}
+						if nxt < 0 || nxt >= trieLen {
+							errCode = 1
+							break
+						}
+						let nv = tp[nxt]
+						if (nv & HUFF_LEAF_BIT) != 0u32 {
+							if outLen >= maxOut {
+								errCode = 1
+								break
+							}
+							op[outLen] = (nv & 0xFFu32) as U8
+							outLen += 1
+							nodeIdx = 0
+							bitsSinceRoot = 0
+							allOnesSinceRoot = true
+							if bitCount >= 12 || pos < end {
+								break
+							}
+						} else {
+							nodeIdx = nxt
+						}
+					}
+					if errCode != 0 {
+						break
+					}
+				}
+				if errCode == 0 && nodeIdx != 0 {
+					if bitsSinceRoot > 7 || !allOnesSinceRoot {
+						errCode = 2
+					}
+				}
+				if errCode == 0 {
+					out.SetLen(outLen)
 				}
 			}
-			let bit = (bitBuf >> ((bitCount - 1) as U64)) & 1u64
-			bitCount -= 1
-			bitBuf = bitBuf & LowBitMask(bitCount)
-			bitsSinceRoot += 1
-			if bit == 0u64 {
-				allOnesSinceRoot = false
-				nodeIdx = self.trie[nodeIdx].left
-			} else {
-				nodeIdx = self.trie[nodeIdx].right
-			}
-			if nodeIdx < 0 {
-				return .Err(.InvalidHuffmanEos)
-			}
-			let sym = self.trie[nodeIdx].sym
-			if sym >= 0 {
-				out.Push(sym as U8)
-				nodeIdx = 0
-				bitsSinceRoot = 0
-				allOnesSinceRoot = true
-			}
 		}
-		if nodeIdx != 0 {
-			if bitsSinceRoot > 7 || !allOnesSinceRoot {
-				return .Err(.InvalidHuffmanPadding)
-			}
+		if errCode == 1 {
+			return .Err(.InvalidHuffmanEos)
+		}
+		if errCode == 2 {
+			return .Err(.InvalidHuffmanPadding)
 		}
 		.Ok(out)
 	}

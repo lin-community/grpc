@@ -1,5 +1,7 @@
 //! Pure-Lin RFC 9113 HTTP/2 framing, settings, stream state validation, header block assembly, and flow control.
 
+import core.mem
+
 /// RFC 9113 §3.4 HTTP/2 client connection preface (24 octets).
 pub const H2_CLIENT_PREFACE: String = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"
 
@@ -268,12 +270,14 @@ fun AppendU32BE(buf: List[U8], v: U32) {
 	buf.Push((v & 0xFFu32) as U8)
 }
 
+@NoGC
 fun ReadU16BE(data: List[U8], pos: I64) -> U16 {
 	let b0 = data[pos] as U16
 	let b1 = data[pos + 1] as U16
 	(b0 << 8u16) | b1
 }
 
+@NoGC
 fun ReadU24BE(data: List[U8], pos: I64) -> I64 {
 	let b0 = data[pos] as I64
 	let b1 = data[pos + 1] as I64
@@ -281,7 +285,38 @@ fun ReadU24BE(data: List[U8], pos: I64) -> I64 {
 	(b0 << 16) | (b1 << 8) | b2
 }
 
+@When(BuildTarget.ARCH == .X86_64 || BuildTarget.ARCH == .AArch64)
+@NoGC
+fun ReadU32BePtr(p: *U8) -> U32 {
+	unsafe {
+		let le = mem.ReadUnaligned[U32](p as *U32)
+		((le & 0x000000FFu32) << 24u32) | ((le & 0x0000FF00u32) << 8u32) |
+			((le & 0x00FF0000u32) >> 8u32) | ((le & 0xFF000000u32) >> 24u32)
+	}
+}
+
+@When(!(BuildTarget.ARCH == .X86_64 || BuildTarget.ARCH == .AArch64))
+@NoGC
+fun ReadU32BePtr(p: *U8) -> U32 {
+	unsafe {
+		let b0 = p[0] as U32
+		let b1 = p[1] as U32
+		let b2 = p[2] as U32
+		let b3 = p[3] as U32
+		(b0 << 24u32) | (b1 << 16u32) | (b2 << 8u32) | b3
+	}
+}
+
+@NoGC
 fun ReadU32BE(data: List[U8], pos: I64) -> U32 {
+	if pos >= 0 && data.Len() - pos >= 4 {
+		fixed (data) {
+			// SAFETY: `pos >= 0` and `data.Len() - pos >= 4` guarantee `data[pos..pos+4]` is in-bounds.
+			unsafe {
+				return ReadU32BePtr(data.AsPtr() + pos)
+			}
+		}
+	}
 	let b0 = data[pos] as U32
 	let b1 = data[pos + 1] as U32
 	let b2 = data[pos + 2] as U32

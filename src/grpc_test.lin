@@ -1694,6 +1694,81 @@ fun TestHttp2PendingEventQueueCompaction(t: ^testing.Test) {
 	serverTask.Join()
 }
 
+@Test
+fun TestHpackStaticTableParityAndAdversarialBounds(t: ^testing.Test) {
+	// 1. Exhaustive parity check of length-dispatched StaticTableSearch against StaticTableGet(1..61).
+	var i: I64 = 1
+	for i <= HPACK_STATIC_TABLE_LEN {
+		let entry = match StaticTableGet(i) {
+			.Some(h) => h
+			.None => panic ("missing static table entry " + i.ToString())
+		}
+		let exact = StaticTableSearch(entry.name, entry.value)
+		t.Equal(exact.0, i)
+		t.Assert(exact.1, "exact match for static table index " + i.ToString())
+		let nameOnly = StaticTableSearch(entry.name, "__non_matching_value__")
+		t.Assert(nameOnly.0 >= 1 && nameOnly.0 <= i, "name-only match returns first matching index")
+		t.Assert(!nameOnly.1, "name-only match must have exact=false")
+		i += 1
+	}
+	let miss = StaticTableSearch("x-custom-missing", "val")
+	t.Equal(miss.0, 0)
+	t.Assert(!miss.1, "unknown header must return (0, false)")
+
+	// 2. Malformed HPACK: prefix int overflow, truncated literal, invalid EOS, >7-bit padding, non-1 padding,
+	// mid-block table size update, table size exceeding protocol limit.
+	var dec = HpackDecoder.WithMaxTableSize(64)
+	let overflowInt: List[U8] = [
+		0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0x01u8,
+	]
+	match dec.Decode(overflowInt) {
+		.Ok(_) => t.Assert(false, "overflow prefix int must fail")
+		.Err(_) => {}
+	}
+	let truncLit: List[U8] = [0x00u8, 0x7Fu8, 0xFFu8, 0x7Fu8]
+	match dec.Decode(truncLit) {
+		.Ok(_) => t.Assert(false, "truncated literal length must fail")
+		.Err(_) => {}
+	}
+	let badEos: List[U8] = [0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8]
+	match HuffmanDecode(badEos) {
+		.Ok(_) => t.Assert(false, "32-bit all-1s EOS must fail")
+		.Err(_) => {}
+	}
+	let overPad: List[U8] = [0xFFu8]
+	match HuffmanDecode(overPad) {
+		.Ok(_) => t.Assert(false, "8-bit all-1s padding (>7 bits) must fail")
+		.Err(_) => {}
+	}
+	let nonOnePad: List[U8] = [0x00u8]
+	match HuffmanDecode(nonOnePad) {
+		.Ok(_) => t.Assert(false, "non-1 trailing padding must fail")
+		.Err(_) => {}
+	}
+	let midSizeUpdate: List[U8] = [0x82u8, 0x20u8]
+	match dec.Decode(midSizeUpdate) {
+		.Ok(_) => t.Assert(false, "mid-block table size update must fail")
+		.Err(_) => {}
+	}
+	let overLimitUpdate: List[U8] = [0x3Fu8, 0x7Fu8]
+	match dec.Decode(overLimitUpdate) {
+		.Ok(_) => t.Assert(false, "table size update > protocol limit must fail")
+		.Err(_) => {}
+	}
+
+	// 3. Truncated/oversized gRPC & HTTP/2 frame header bounds.
+	let truncGrpc: List[U8] = [0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x0Au8, 0x01u8]
+	match DecodeGrpcFrame(truncGrpc, 1024) {
+		.Ok(_) => t.Assert(false, "truncated gRPC body must fail")
+		.Err(_) => {}
+	}
+	let hugeGrpc: List[U8] = [0x00u8, 0x7Fu8, 0xFFu8, 0xFFu8, 0xFFu8]
+	match DecodeGrpcFrame(hugeGrpc, 1024) {
+		.Ok(_) => t.Assert(false, "oversized gRPC frame must fail")
+		.Err(_) => {}
+	}
+}
+
 @Bench
 fun BenchGrpcHpackHuffmanRoundtrip4KB(b: ^testing.Bench) {
 	let sb = StringBuilder.New()

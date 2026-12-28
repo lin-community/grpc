@@ -27,8 +27,10 @@ pub fun HuffmanEncode(data: List[U8]) -> List[U8] {
 /// Encodes a string using the RFC 7541 Appendix B canonical Huffman table.
 pub fun HuffmanEncodeString(s: String) -> List[U8] {
 	let codec = GetHuffmanCodec()
-	let out: List[U8] = List[U8].WithCapacity(codec.EncodedStringLen(s))
-	codec.EncodeStringBytesInto(out, s)
+	let bs = s.Bytes()
+	let encLen = codec.EncodedSliceLen(bs)
+	let out: List[U8] = List[U8].WithCapacity(encLen)
+	codec.EncodeSliceInto(out, bs, encLen)
 	out
 }
 
@@ -252,10 +254,11 @@ def HpackEncoder {
 
 	fun EncodeStringLiteral(self, buf: List[U8], s: String, allowHuffman: Bool) {
 		if allowHuffman {
-			let huffLen = self.huffman.EncodedStringLen(s)
+			let bs = s.Bytes()
+			let huffLen = self.huffman.EncodedSliceLen(bs)
 			if huffLen <= s.Len() {
 				EncodePrefixInt(buf, 7, 0x80u8, huffLen)
-				self.huffman.EncodeStringBytesInto(buf, s)
+				self.huffman.EncodeSliceInto(buf, bs, huffLen)
 				return
 			}
 		}
@@ -446,7 +449,7 @@ def HpackDecoder {
 		let lenRes = try DecodePrefixInt(data, pos, 7)
 		let strLen = lenRes.0
 		let start = lenRes.1
-		if strLen < 0 || start + strLen > data.Len() {
+		if strLen < 0 || strLen > data.Len() - start {
 			return .Err(.UnexpectedEof)
 		}
 		let end = start + strLen
