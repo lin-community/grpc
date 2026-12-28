@@ -60,7 +60,8 @@ def HpackError {
 			.InvalidHuffmanPadding => "hpack: invalid Huffman padding"
 			.InvalidHuffmanEos => "hpack: unexpected EOS symbol in Huffman stream"
 			.TableSizeUpdateNotAllowed => "hpack: dynamic table size update only allowed at start of header block"
-			.TableSizeExceedsLimit(got, limit) => "hpack: dynamic table size update " + got.ToString() + " exceeds limit " + limit.ToString()
+			.TableSizeExceedsLimit(got, limit) => "hpack: dynamic table size update " + got.ToString() + " exceeds limit " +
+				limit.ToString()
 		}
 	}
 }
@@ -93,12 +94,16 @@ pub fun AppendStringBytes(buf: List[U8], s: String) {
 
 /// Converts a `List[U8]` of raw bytes into a `String`.
 pub fun BytesToString(data: List[U8]) -> String {
-	if data.Len() == 0 { return "" }
+	if data.Len() == 0 {
+		return ""
+	}
 	String.FromBytes(data[0..data.Len()])
 }
 
 fun BytesRangeToString(data: List[U8], start: I64, end: I64) -> String {
-	if end <= start { return "" }
+	if end <= start {
+		return ""
+	}
 	String.FromBytes(data[start..end])
 }
 
@@ -195,7 +200,9 @@ fun StaticTableValue(index: I64) -> String {
 
 /// Looks up a 1-based entry in the RFC 7541 Appendix A static table (`1..=61`).
 pub fun StaticTableGet(index: I64) -> ?HpackHeader {
-	if index < 1 || index > HPACK_STATIC_TABLE_LEN { return .None }
+	if index < 1 || index > HPACK_STATIC_TABLE_LEN {
+		return .None
+	}
 	.Some(HpackHeader.New(StaticTableName(index), StaticTableValue(index)))
 }
 
@@ -206,7 +213,9 @@ pub fun StaticTableSearch(name: String, value: String) -> struct(I64, Bool) {
 	var i: I64 = 1
 	for i <= HPACK_STATIC_TABLE_LEN {
 		if StaticTableName(i) == name {
-			if StaticTableValue(i) == value { return .(i, true) }
+			if StaticTableValue(i) == value {
+				return .(i, true)
+			}
 			if nameIdx == 0 {
 				nameIdx = i
 			}
@@ -225,13 +234,13 @@ pub fun StaticTableSearch(name: String, value: String) -> struct(I64, Bool) {
 pub fun EncodePrefixInt(buf: List[U8], prefixBits: I64, firstByteMask: U8, value: I64) {
 	let maxPrefix: I64 = (1 << prefixBits) - 1
 	if value < maxPrefix {
-		buf.Push(firstByteMask | value as U8)
+		buf.Push(firstByteMask | (value as U8))
 		return
 	}
-	buf.Push(firstByteMask | maxPrefix as U8)
+	buf.Push(firstByteMask | (maxPrefix as U8))
 	var rem = value - maxPrefix
 	for rem >= 128 {
-		buf.Push((rem & 127 | 128) as U8)
+		buf.Push(((rem & 127) | 128) as U8)
 		rem = rem >> 7
 	}
 	buf.Push(rem as U8)
@@ -240,28 +249,40 @@ pub fun EncodePrefixInt(buf: List[U8], prefixBits: I64, firstByteMask: U8, value
 /// Decodes an RFC 7541 §5.1 `N`-bit prefix integer starting at `data[pos]`.
 /// Returns `(decodedValue, nextPosition)`.
 pub fun DecodePrefixInt(data: List[U8], pos: I64, prefixBits: I64) -> struct(I64, I64) ! HpackError {
-	if prefixBits < 1 || prefixBits > 8 { return .Err(.InvalidPrefix(prefixBits)) }
-	if pos >= data.Len() { return .Err(.UnexpectedEof) }
+	if prefixBits < 1 || prefixBits > 8 {
+		return .Err(.InvalidPrefix(prefixBits))
+	}
+	if pos >= data.Len() {
+		return .Err(.UnexpectedEof)
+	}
 	let maxPrefix: I64 = (1 << prefixBits) - 1
-	let first = data[pos] as I64 & maxPrefix
+	let first = (data[pos] as I64) & maxPrefix
 	var cur = pos + 1
-	if first < maxPrefix { return .Ok(.(first, cur)) }
+	if first < maxPrefix {
+		return .Ok(.(first, cur))
+	}
 	var value = first
 	var shift: I64 = 0
 	for {
-		if cur >= data.Len() { return .Err(.UnexpectedEof) }
+		if cur >= data.Len() {
+			return .Err(.UnexpectedEof)
+		}
 		let b = data[cur] as I64
 		cur += 1
 		if shift >= 56 {
 			// Guard against I64 overflow when shifting 7-bit chunks.
-			if shift >= 63 || b & 127 > 0x7FFFFFFFFFFFFFFF >> shift {
+			if shift >= 63 || (b & 127) > (0x7FFFFFFFFFFFFFFF >> shift) {
 				return .Err(.IntegerOverflow)
 			}
 		}
 		let add = (b & 127) << shift
-		if value > 0x7FFFFFFFFFFFFFFF - add { return .Err(.IntegerOverflow) }
+		if value > 0x7FFFFFFFFFFFFFFF - add {
+			return .Err(.IntegerOverflow)
+		}
 		value += add
-		if b & 128 == 0 { return .Ok(.(value, cur)) }
+		if (b & 128) == 0 {
+			return .Ok(.(value, cur))
+		}
 		shift += 7
 	}
 	.Err(.IntegerOverflow)
@@ -272,12 +293,60 @@ pub fun DecodePrefixInt(data: List[U8], pos: I64, prefixBits: I64) -> struct(I64
 // ============================================================================
 
 fun MakeHuffmanCodes() -> List[U32] {
-	let c: List[U32] = [0x1ff8u32, 0x7fffd8u32, 0xfffffe2u32, 0xfffffe3u32, 0xfffffe4u32, 0xfffffe5u32, 0xfffffe6u32, 0xfffffe7u32, 0xfffffe8u32, 0xffffeau32, 0x3ffffffcu32, 0xfffffe9u32, 0xfffffeau32, 0x3ffffffdu32, 0xfffffebu32, 0xfffffecu32, 0xfffffedu32, 0xfffffeeu32, 0xfffffefu32, 0xffffff0u32, 0xffffff1u32, 0xffffff2u32, 0x3ffffffeu32, 0xffffff3u32, 0xffffff4u32, 0xffffff5u32, 0xffffff6u32, 0xffffff7u32, 0xffffff8u32, 0xffffff9u32, 0xffffffau32, 0xffffffbu32, 0x14u32, 0x3f8u32, 0x3f9u32, 0xffau32, 0x1ff9u32, 0x15u32, 0xf8u32, 0x7fau32, 0x3fau32, 0x3fbu32, 0xf9u32, 0x7fbu32, 0xfau32, 0x16u32, 0x17u32, 0x18u32, 0x0u32, 0x1u32, 0x2u32, 0x19u32, 0x1au32, 0x1bu32, 0x1cu32, 0x1du32, 0x1eu32, 0x1fu32, 0x5cu32, 0xfbu32, 0x7ffcu32, 0x20u32, 0xffbu32, 0x3fcu32, 0x1ffau32, 0x21u32, 0x5du32, 0x5eu32, 0x5fu32, 0x60u32, 0x61u32, 0x62u32, 0x63u32, 0x64u32, 0x65u32, 0x66u32, 0x67u32, 0x68u32, 0x69u32, 0x6au32, 0x6bu32, 0x6cu32, 0x6du32, 0x6eu32, 0x6fu32, 0x70u32, 0x71u32, 0x72u32, 0xfcu32, 0x73u32, 0xfdu32, 0x1ffbu32, 0x7fff0u32, 0x1ffcu32, 0x3ffcu32, 0x22u32, 0x7ffdu32, 0x3u32, 0x23u32, 0x4u32, 0x24u32, 0x5u32, 0x25u32, 0x26u32, 0x27u32, 0x6u32, 0x74u32, 0x75u32, 0x28u32, 0x29u32, 0x2au32, 0x7u32, 0x2bu32, 0x76u32, 0x2cu32, 0x8u32, 0x9u32, 0x2du32, 0x77u32, 0x78u32, 0x79u32, 0x7au32, 0x7bu32, 0x7ffeu32, 0x7fcu32, 0x3ffdu32, 0x1ffdu32, 0xffffffcu32, 0xfffe6u32, 0x3fffd2u32, 0xfffe7u32, 0xfffe8u32, 0x3fffd3u32, 0x3fffd4u32, 0x3fffd5u32, 0x7fffd9u32, 0x3fffd6u32, 0x7fffdau32, 0x7fffdbu32, 0x7fffdcu32, 0x7fffddu32, 0x7fffdeu32, 0xffffebu32, 0x7fffdfu32, 0xffffecu32, 0xffffedu32, 0x3fffd7u32, 0x7fffe0u32, 0xffffeeu32, 0x7fffe1u32, 0x7fffe2u32, 0x7fffe3u32, 0x7fffe4u32, 0x1fffdcu32, 0x3fffd8u32, 0x7fffe5u32, 0x3fffd9u32, 0x7fffe6u32, 0x7fffe7u32, 0xffffefu32, 0x3fffdau32, 0x1fffddu32, 0xfffe9u32, 0x3fffdbu32, 0x3fffdcu32, 0x7fffe8u32, 0x7fffe9u32, 0x1fffdeu32, 0x7fffeau32, 0x3fffddu32, 0x3fffdeu32, 0xfffff0u32, 0x1fffdfu32, 0x3fffdfu32, 0x7fffebu32, 0x7fffecu32, 0x1fffe0u32, 0x1fffe1u32, 0x3fffe0u32, 0x1fffe2u32, 0x7fffedu32, 0x3fffe1u32, 0x7fffeeu32, 0x7fffefu32, 0xfffeau32, 0x3fffe2u32, 0x3fffe3u32, 0x3fffe4u32, 0x7ffff0u32, 0x3fffe5u32, 0x3fffe6u32, 0x7ffff1u32, 0x3ffffe0u32, 0x3ffffe1u32, 0xfffebu32, 0x7fff1u32, 0x3fffe7u32, 0x7ffff2u32, 0x3fffe8u32, 0x1ffffecu32, 0x3ffffe2u32, 0x3ffffe3u32, 0x3ffffe4u32, 0x7ffffdeu32, 0x7ffffdfu32, 0x3ffffe5u32, 0xfffff1u32, 0x1ffffedu32, 0x7fff2u32, 0x1fffe3u32, 0x3ffffe6u32, 0x7ffffe0u32, 0x7ffffe1u32, 0x3ffffe7u32, 0x7ffffe2u32, 0xfffff2u32, 0x1fffe4u32, 0x1fffe5u32, 0x3ffffe8u32, 0x3ffffe9u32, 0xffffffdu32, 0x7ffffe3u32, 0x7ffffe4u32, 0x7ffffe5u32, 0xfffecu32, 0xfffff3u32, 0xfffedu32, 0x1fffe6u32, 0x3fffe9u32, 0x1fffe7u32, 0x1fffe8u32, 0x7ffff3u32, 0x3fffeau32, 0x3fffebu32, 0x1ffffeeu32, 0x1ffffefu32, 0xfffff4u32, 0xfffff5u32, 0x3ffffeau32, 0x7ffff4u32, 0x3ffffebu32, 0x7ffffe6u32, 0x3ffffecu32, 0x3ffffedu32, 0x7ffffe7u32, 0x7ffffe8u32, 0x7ffffe9u32, 0x7ffffeau32, 0x7ffffebu32, 0xffffffeu32, 0x7ffffecu32, 0x7ffffedu32, 0x7ffffeeu32, 0x7ffffefu32, 0x7fffff0u32, 0x3ffffeeu32]
+	let c: List[U32] = [
+		0x1ff8u32, 0x7fffd8u32, 0xfffffe2u32, 0xfffffe3u32, 0xfffffe4u32, 0xfffffe5u32,
+		0xfffffe6u32, 0xfffffe7u32, 0xfffffe8u32, 0xffffeau32, 0x3ffffffcu32, 0xfffffe9u32,
+		0xfffffeau32, 0x3ffffffdu32, 0xfffffebu32, 0xfffffecu32, 0xfffffedu32, 0xfffffeeu32,
+		0xfffffefu32, 0xffffff0u32, 0xffffff1u32, 0xffffff2u32, 0x3ffffffeu32, 0xffffff3u32,
+		0xffffff4u32, 0xffffff5u32, 0xffffff6u32, 0xffffff7u32, 0xffffff8u32, 0xffffff9u32,
+		0xffffffau32, 0xffffffbu32, 0x14u32, 0x3f8u32, 0x3f9u32, 0xffau32, 0x1ff9u32, 0x15u32,
+		0xf8u32, 0x7fau32, 0x3fau32, 0x3fbu32, 0xf9u32, 0x7fbu32, 0xfau32, 0x16u32, 0x17u32,
+		0x18u32, 0x0u32, 0x1u32, 0x2u32, 0x19u32, 0x1au32, 0x1bu32, 0x1cu32, 0x1du32, 0x1eu32,
+		0x1fu32, 0x5cu32, 0xfbu32, 0x7ffcu32, 0x20u32, 0xffbu32, 0x3fcu32, 0x1ffau32, 0x21u32,
+		0x5du32, 0x5eu32, 0x5fu32, 0x60u32, 0x61u32, 0x62u32, 0x63u32, 0x64u32, 0x65u32, 0x66u32,
+		0x67u32, 0x68u32, 0x69u32, 0x6au32, 0x6bu32, 0x6cu32, 0x6du32, 0x6eu32, 0x6fu32, 0x70u32,
+		0x71u32, 0x72u32, 0xfcu32, 0x73u32, 0xfdu32, 0x1ffbu32, 0x7fff0u32, 0x1ffcu32, 0x3ffcu32,
+		0x22u32, 0x7ffdu32, 0x3u32, 0x23u32, 0x4u32, 0x24u32, 0x5u32, 0x25u32, 0x26u32, 0x27u32,
+		0x6u32, 0x74u32, 0x75u32, 0x28u32, 0x29u32, 0x2au32, 0x7u32, 0x2bu32, 0x76u32, 0x2cu32,
+		0x8u32, 0x9u32, 0x2du32, 0x77u32, 0x78u32, 0x79u32, 0x7au32, 0x7bu32, 0x7ffeu32, 0x7fcu32,
+		0x3ffdu32, 0x1ffdu32, 0xffffffcu32, 0xfffe6u32, 0x3fffd2u32, 0xfffe7u32, 0xfffe8u32,
+		0x3fffd3u32, 0x3fffd4u32, 0x3fffd5u32, 0x7fffd9u32, 0x3fffd6u32, 0x7fffdau32, 0x7fffdbu32,
+		0x7fffdcu32, 0x7fffddu32, 0x7fffdeu32, 0xffffebu32, 0x7fffdfu32, 0xffffecu32, 0xffffedu32,
+		0x3fffd7u32, 0x7fffe0u32, 0xffffeeu32, 0x7fffe1u32, 0x7fffe2u32, 0x7fffe3u32, 0x7fffe4u32,
+		0x1fffdcu32, 0x3fffd8u32, 0x7fffe5u32, 0x3fffd9u32, 0x7fffe6u32, 0x7fffe7u32, 0xffffefu32,
+		0x3fffdau32, 0x1fffddu32, 0xfffe9u32, 0x3fffdbu32, 0x3fffdcu32, 0x7fffe8u32, 0x7fffe9u32,
+		0x1fffdeu32, 0x7fffeau32, 0x3fffddu32, 0x3fffdeu32, 0xfffff0u32, 0x1fffdfu32, 0x3fffdfu32,
+		0x7fffebu32, 0x7fffecu32, 0x1fffe0u32, 0x1fffe1u32, 0x3fffe0u32, 0x1fffe2u32, 0x7fffedu32,
+		0x3fffe1u32, 0x7fffeeu32, 0x7fffefu32, 0xfffeau32, 0x3fffe2u32, 0x3fffe3u32, 0x3fffe4u32,
+		0x7ffff0u32, 0x3fffe5u32, 0x3fffe6u32, 0x7ffff1u32, 0x3ffffe0u32, 0x3ffffe1u32, 0xfffebu32,
+		0x7fff1u32, 0x3fffe7u32, 0x7ffff2u32, 0x3fffe8u32, 0x1ffffecu32, 0x3ffffe2u32, 0x3ffffe3u32,
+		0x3ffffe4u32, 0x7ffffdeu32, 0x7ffffdfu32, 0x3ffffe5u32, 0xfffff1u32, 0x1ffffedu32,
+		0x7fff2u32, 0x1fffe3u32, 0x3ffffe6u32, 0x7ffffe0u32, 0x7ffffe1u32, 0x3ffffe7u32,
+		0x7ffffe2u32, 0xfffff2u32, 0x1fffe4u32, 0x1fffe5u32, 0x3ffffe8u32, 0x3ffffe9u32,
+		0xffffffdu32, 0x7ffffe3u32, 0x7ffffe4u32, 0x7ffffe5u32, 0xfffecu32, 0xfffff3u32, 0xfffedu32,
+		0x1fffe6u32, 0x3fffe9u32, 0x1fffe7u32, 0x1fffe8u32, 0x7ffff3u32, 0x3fffeau32, 0x3fffebu32,
+		0x1ffffeeu32, 0x1ffffefu32, 0xfffff4u32, 0xfffff5u32, 0x3ffffeau32, 0x7ffff4u32,
+		0x3ffffebu32, 0x7ffffe6u32, 0x3ffffecu32, 0x3ffffedu32, 0x7ffffe7u32, 0x7ffffe8u32,
+		0x7ffffe9u32, 0x7ffffeau32, 0x7ffffebu32, 0xffffffeu32, 0x7ffffecu32, 0x7ffffedu32,
+		0x7ffffeeu32, 0x7ffffefu32, 0x7fffff0u32, 0x3ffffeeu32
+	]
 	c
 }
 
 fun MakeHuffmanLens() -> List[I64] {
-	let l: List[I64] = [13, 23, 28, 28, 28, 28, 28, 28, 28, 24, 30, 28, 28, 30, 28, 28, 28, 28, 28, 28, 28, 28, 30, 28, 28, 28, 28, 28, 28, 28, 28, 28, 6, 10, 10, 12, 13, 6, 8, 11, 10, 10, 8, 11, 8, 6, 6, 6, 5, 5, 5, 6, 6, 6, 6, 6, 6, 6, 7, 8, 15, 6, 12, 10, 13, 6, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 8, 7, 8, 13, 19, 13, 14, 6, 15, 5, 6, 5, 6, 5, 6, 6, 6, 5, 7, 7, 6, 6, 6, 5, 6, 7, 6, 5, 5, 6, 7, 7, 7, 7, 7, 15, 11, 14, 13, 28, 20, 22, 20, 20, 22, 22, 22, 23, 22, 23, 23, 23, 23, 23, 24, 23, 24, 24, 22, 23, 24, 23, 23, 23, 23, 21, 22, 23, 22, 23, 23, 24, 22, 21, 20, 22, 22, 23, 23, 21, 23, 22, 22, 24, 21, 22, 23, 23, 21, 21, 22, 21, 23, 22, 23, 23, 20, 22, 22, 22, 23, 22, 22, 23, 26, 26, 20, 19, 22, 23, 22, 25, 26, 26, 26, 27, 27, 26, 24, 25, 19, 21, 26, 27, 27, 26, 27, 24, 21, 21, 26, 26, 28, 27, 27, 27, 20, 24, 20, 21, 22, 21, 21, 23, 22, 22, 25, 25, 24, 24, 26, 23, 26, 27, 26, 26, 27, 27, 27, 27, 27, 28, 27, 27, 27, 27, 27, 26]
+	let l: List[I64] = [
+		13, 23, 28, 28, 28, 28, 28, 28, 28, 24, 30, 28, 28, 30, 28, 28, 28, 28, 28, 28, 28, 28, 30,
+		28, 28, 28, 28, 28, 28, 28, 28, 28, 6, 10, 10, 12, 13, 6, 8, 11, 10, 10, 8, 11, 8, 6, 6, 6,
+		5, 5, 5, 6, 6, 6, 6, 6, 6, 6, 7, 8, 15, 6, 12, 10, 13, 6, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7,
+		7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 8, 7, 8, 13, 19, 13, 14, 6, 15, 5, 6, 5, 6, 5, 6, 6, 6, 5,
+		7, 7, 6, 6, 6, 5, 6, 7, 6, 5, 5, 6, 7, 7, 7, 7, 7, 15, 11, 14, 13, 28, 20, 22, 20, 20, 22,
+		22, 22, 23, 22, 23, 23, 23, 23, 23, 24, 23, 24, 24, 22, 23, 24, 23, 23, 23, 23, 21, 22, 23,
+		22, 23, 23, 24, 22, 21, 20, 22, 22, 23, 23, 21, 23, 22, 22, 24, 21, 22, 23, 23, 21, 21, 22,
+		21, 23, 22, 23, 23, 20, 22, 22, 22, 23, 22, 22, 23, 26, 26, 20, 19, 22, 23, 22, 25, 26, 26,
+		26, 27, 27, 26, 24, 25, 19, 21, 26, 27, 27, 26, 27, 24, 21, 21, 26, 26, 28, 27, 27, 27, 20,
+		24, 20, 21, 22, 21, 21, 23, 22, 22, 25, 25, 24, 24, 26, 23, 26, 27, 26, 26, 27, 27, 27, 27,
+		27, 28, 27, 27, 27, 27, 27, 26
+	]
 	l
 }
 
@@ -301,9 +370,13 @@ struct HuffmanCodec {
 }
 
 fun LowBitMask(bits: I64) -> U64 {
-	if bits <= 0 { return 0u64 }
-	if bits >= 64 { return 0xFFFFFFFFFFFFFFFFu64 }
-	(1u64 << bits as U64) - 1u64
+	if bits <= 0 {
+		return 0u64
+	}
+	if bits >= 64 {
+		return 0xFFFFFFFFFFFFFFFFu64
+	}
+	(1u64 << (bits as U64)) - 1u64
 }
 
 def HuffmanCodec {
@@ -319,7 +392,7 @@ def HuffmanCodec {
 			var nodeIdx: I64 = 0
 			var b = bits - 1
 			for b >= 0 {
-				let bit = code >> b as U64 & 1u64
+				let bit = (code >> (b as U64)) & 1u64
 				if bit == 0u64 {
 					var nxt = trie[nodeIdx].left
 					if nxt == -1 {
@@ -357,8 +430,12 @@ def HuffmanCodec {
 			var entryNode: I64 = -1
 			var b = 7
 			for b >= 0 {
-				let bit = w >> b & 1
-				node = if bit == 0 { trie[node].left } else { trie[node].right }
+				let bit = (w >> b) & 1
+				node = if bit == 0 {
+					trie[node].left
+				} else {
+					trie[node].right
+				}
 				depth += 1
 				if node < 0 {
 					entrySym = -2
@@ -408,18 +485,18 @@ def HuffmanCodec {
 			let idx = s.ByteAt(i) as I64
 			let code = self.codes[idx] as U64
 			let nbits = self.lens[idx]
-			acc = acc << nbits as U64 | code
+			acc = (acc << (nbits as U64)) | code
 			accBits += nbits
 			for accBits >= 8 {
 				accBits -= 8
-				out.Push((acc >> accBits as U64 & 0xFFu64) as U8)
+				out.Push(((acc >> (accBits as U64)) & 0xFFu64) as U8)
 			}
 			i += 1
 		}
 		if accBits > 0 {
 			let padBits = 8 - accBits
-			let padMask = (1u64 << padBits as U64) - 1u64
-			out.Push(((acc << padBits as U64 | padMask) & 0xFFu64) as U8)
+			let padMask = (1u64 << (padBits as U64)) - 1u64
+			out.Push((((acc << (padBits as U64)) | padMask) & 0xFFu64) as U8)
 		}
 	}
 
@@ -442,18 +519,18 @@ def HuffmanCodec {
 			let idx = data[i] as I64
 			let code = self.codes[idx] as U64
 			let nbits = self.lens[idx]
-			acc = acc << nbits as U64 | code
+			acc = (acc << (nbits as U64)) | code
 			accBits += nbits
 			for accBits >= 8 {
 				accBits -= 8
-				out.Push((acc >> accBits as U64 & 0xFFu64) as U8)
+				out.Push(((acc >> (accBits as U64)) & 0xFFu64) as U8)
 			}
 			i += 1
 		}
 		if accBits > 0 {
 			let padBits = 8 - accBits
-			let padMask = (1u64 << padBits as U64) - 1u64
-			out.Push(((acc << padBits as U64 | padMask) & 0xFFu64) as U8)
+			let padMask = (1u64 << (padBits as U64)) - 1u64
+			out.Push((((acc << (padBits as U64)) | padMask) & 0xFFu64) as U8)
 		}
 		out
 	}
@@ -469,13 +546,15 @@ def HuffmanCodec {
 		var allOnesSinceRoot = true
 		for {
 			for bitCount <= 56 && pos < end {
-				bitBuf = bitBuf << 8 as U64 | data[pos] as U64
+				bitBuf = (bitBuf << (8 as U64)) | (data[pos] as U64)
 				bitCount += 8
 				pos += 1
 			}
-			if bitCount == 0 { break }
+			if bitCount == 0 {
+				break
+			}
 			if nodeIdx == 0 && bitCount >= 8 {
-				let w = (bitBuf >> (bitCount - 8) as U64 & 0xFFu64) as I64
+				let w = ((bitBuf >> ((bitCount - 8) as U64)) & 0xFFu64) as I64
 				let ent = self.root[w]
 				if ent.sym >= 0 {
 					bitCount -= ent.bits
@@ -495,7 +574,7 @@ def HuffmanCodec {
 					return .Err(.InvalidHuffmanEos)
 				}
 			}
-			let bit = bitBuf >> (bitCount - 1) as U64 & 1u64
+			let bit = (bitBuf >> ((bitCount - 1) as U64)) & 1u64
 			bitCount -= 1
 			bitBuf = bitBuf & LowBitMask(bitCount)
 			bitsSinceRoot += 1
@@ -505,7 +584,9 @@ def HuffmanCodec {
 			} else {
 				nodeIdx = self.trie[nodeIdx].right
 			}
-			if nodeIdx < 0 { return .Err(.InvalidHuffmanEos) }
+			if nodeIdx < 0 {
+				return .Err(.InvalidHuffmanEos)
+			}
 			let sym = self.trie[nodeIdx].sym
 			if sym >= 0 {
 				out.Push(sym as U8)

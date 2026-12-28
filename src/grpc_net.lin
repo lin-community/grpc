@@ -125,11 +125,19 @@ def GrpcClient {
 				return .Err(MapH2ErrorToGrpc(e))
 			}
 		}
-		let maxMsg = if opts.maxMessageSize > 0 { opts.maxMessageSize } else { GRPC_DEFAULT_MAX_MESSAGE_SIZE }
+		let maxMsg = if opts.maxMessageSize > 0 {
+			opts.maxMessageSize
+		} else {
+			GRPC_DEFAULT_MAX_MESSAGE_SIZE
+		}
 		.Ok(GrpcClient{
 			h2: client
 			maxMessageSize: maxMsg
-			defaultTimeoutNs: if opts.defaultTimeoutNs > 0 { opts.defaultTimeoutNs } else { 0 }
+			defaultTimeoutNs: if opts.defaultTimeoutNs > 0 {
+				opts.defaultTimeoutNs
+			} else {
+				0
+			}
 		})
 	}
 
@@ -167,7 +175,12 @@ def GrpcClient {
 
 	/// Executes a server-streaming gRPC call on `path`, returning the full `GrpcResponse` (including `messages`, `headers`, and `trailers`).
 
-	pub fun ServerStreamFull(var self, path: String, reqBytes: List[U8], metadata: Metadata) -> GrpcResponse ! GrpcError {
+	pub fun ServerStreamFull(
+		var self,
+		path: String,
+		reqBytes: List[U8],
+		metadata: Metadata
+	) -> GrpcResponse ! GrpcError {
 		self.UnaryCallFull(path, reqBytes, metadata)
 	}
 
@@ -180,7 +193,12 @@ def GrpcClient {
 
 	/// Executes a client-streaming gRPC call on `path`, sending all `messages` as length-prefixed frames over one HTTP/2 stream.
 
-	pub fun ClientStream(var self, path: String, messages: List[List[U8]], metadata: Metadata) -> GrpcResponse ! GrpcError {
+	pub fun ClientStream(
+		var self,
+		path: String,
+		messages: List[List[U8]],
+		metadata: Metadata
+	) -> GrpcResponse ! GrpcError {
 		let extraHdrs = BuildGrpcRequestExtraHeaders(metadata, self.defaultTimeoutNs)
 		let sid = match self.h2.OpenStream("POST", path, extraHdrs, false) {
 			.Ok(id) => id
@@ -223,7 +241,11 @@ def GrpcClient {
 		var i: I64 = 0
 		for i < reqs.Len() {
 			let r = reqs[i]
-			let tNs = if r.timeoutNs > 0 { r.timeoutNs } else { self.defaultTimeoutNs }
+			let tNs = if r.timeoutNs > 0 {
+				r.timeoutNs
+			} else {
+				self.defaultTimeoutNs
+			}
 			let extraHdrs = BuildGrpcRequestExtraHeaders(r.metadata, tNs)
 			let framed = EncodeGrpcMessage(r.payload)
 			let sid = match self.h2.StartRequest("POST", r.path, extraHdrs, framed) {
@@ -336,7 +358,11 @@ def GrpcServer {
 				return .Err(MapH2ErrorToGrpc(e))
 			}
 		}
-		let maxMsg = if opts.maxMessageSize > 0 { opts.maxMessageSize } else { GRPC_DEFAULT_MAX_MESSAGE_SIZE }
+		let maxMsg = if opts.maxMessageSize > 0 {
+			opts.maxMessageSize
+		} else {
+			GRPC_DEFAULT_MAX_MESSAGE_SIZE
+		}
 		.Ok(GrpcServer{
 			h2: srv
 			routes: []

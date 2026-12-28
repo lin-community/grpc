@@ -219,7 +219,8 @@ def H2Error {
 			.CompressionError(msg) => "http2: compression error: " + msg
 			.StreamClosed(sid) => "http2: stream " + (sid as I64).ToString() + " is closed"
 			.RstStreamReceived(sid, code) => "http2: stream " + (sid as I64).ToString() + " reset with " + code.Name()
-			.GoAwayReceived(lastSid, code, dbg) => "http2: GOAWAY(lastStream=" + (lastSid as I64).ToString() + ", code=" + code.Name() + "): " + dbg
+			.GoAwayReceived(lastSid, code, dbg) => "http2: GOAWAY(lastStream=" + (lastSid as I64).ToString() + ", code=" +
+				code.Name() + "): " + dbg
 			.IoError(msg) => "http2: I/O error: " + msg
 		}
 	}
@@ -250,34 +251,34 @@ def H2Error: ToString {
 // ============================================================================
 
 fun AppendU16BE(buf: List[U8], v: U16) {
-	buf.Push((v >> 8u16 & 0xFFu16) as U8)
+	buf.Push(((v >> 8u16) & 0xFFu16) as U8)
 	buf.Push((v & 0xFFu16) as U8)
 }
 
 fun AppendU24BE(buf: List[U8], v: I64) {
-	buf.Push((v >> 16 & 0xFF) as U8)
-	buf.Push((v >> 8 & 0xFF) as U8)
+	buf.Push(((v >> 16) & 0xFF) as U8)
+	buf.Push(((v >> 8) & 0xFF) as U8)
 	buf.Push((v & 0xFF) as U8)
 }
 
 fun AppendU32BE(buf: List[U8], v: U32) {
-	buf.Push((v >> 24u32 & 0xFFu32) as U8)
-	buf.Push((v >> 16u32 & 0xFFu32) as U8)
-	buf.Push((v >> 8u32 & 0xFFu32) as U8)
+	buf.Push(((v >> 24u32) & 0xFFu32) as U8)
+	buf.Push(((v >> 16u32) & 0xFFu32) as U8)
+	buf.Push(((v >> 8u32) & 0xFFu32) as U8)
 	buf.Push((v & 0xFFu32) as U8)
 }
 
 fun ReadU16BE(data: List[U8], pos: I64) -> U16 {
 	let b0 = data[pos] as U16
 	let b1 = data[pos + 1] as U16
-	b0 << 8u16 | b1
+	(b0 << 8u16) | b1
 }
 
 fun ReadU24BE(data: List[U8], pos: I64) -> I64 {
 	let b0 = data[pos] as I64
 	let b1 = data[pos + 1] as I64
 	let b2 = data[pos + 2] as I64
-	b0 << 16 | b1 << 8 | b2
+	(b0 << 16) | (b1 << 8) | b2
 }
 
 fun ReadU32BE(data: List[U8], pos: I64) -> U32 {
@@ -285,14 +286,16 @@ fun ReadU32BE(data: List[U8], pos: I64) -> U32 {
 	let b1 = data[pos + 1] as U32
 	let b2 = data[pos + 2] as U32
 	let b3 = data[pos + 3] as U32
-	b0 << 24u32 | b1 << 16u32 | b2 << 8u32 | b3
+	(b0 << 24u32) | (b1 << 16u32) | (b2 << 8u32) | b3
 }
 
 /// Appends `src[start..end]` into `dst`.
 pub fun AppendBytesRange(dst: List[U8], src: List[U8], start: I64, end: I64) {
 	let from = if start < 0 { 0 } else { start }
 	let limit = if end > src.Len() { src.Len() } else { end }
-	if from >= limit { return }
+	if from >= limit {
+		return
+	}
 	dst.Reserve(limit - from)
 	dst.AppendSlice(src[from..limit])
 }
@@ -300,7 +303,9 @@ pub fun AppendBytesRange(dst: List[U8], src: List[U8], start: I64, end: I64) {
 fun SliceListU8(src: List[U8], start: I64, end: I64) -> List[U8] {
 	let from = if start < 0 { 0 } else { start }
 	let limit = if end > src.Len() { src.Len() } else { end }
-	if from >= limit { return [] }
+	if from >= limit {
+		return []
+	}
 	let out: List[U8] = List[U8].WithCapacity(limit - from)
 	out.AppendSlice(src[from..limit])
 	out
@@ -422,7 +427,11 @@ def H2Frame {
 	/// Creates a `DATA` frame.
 
 	pub fun Data(streamId: U32, data: List[U8], endStream: Bool) -> H2Frame {
-		let flags = if endStream { H2_FLAG_END_STREAM } else { H2_FLAG_NONE }
+		let flags = if endStream {
+			H2_FLAG_END_STREAM
+		} else {
+			H2_FLAG_NONE
+		}
 		H2Frame.New(.Data, flags, streamId, data)
 	}
 
@@ -442,7 +451,11 @@ def H2Frame {
 	/// Creates a `CONTINUATION` frame.
 
 	pub fun Continuation(streamId: U32, headerBlock: List[U8], endHeaders: Bool) -> H2Frame {
-		let flags = if endHeaders { H2_FLAG_END_HEADERS } else { H2_FLAG_NONE }
+		let flags = if endHeaders {
+			H2_FLAG_END_HEADERS
+		} else {
+			H2_FLAG_NONE
+		}
 		H2Frame.New(.Continuation, flags, streamId, headerBlock)
 	}
 
@@ -526,6 +539,6 @@ def H2Frame {
 	/// Returns `true` if `flag` is set on this frame.
 
 	pub fun HasFlag(self, flag: U8) -> Bool {
-		self.flags & flag != 0u8
+		(self.flags & flag) != 0u8
 	}
 }

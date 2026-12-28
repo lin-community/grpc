@@ -16,16 +16,26 @@ pub fun EncodeH2Frame(frame: H2Frame) -> List[U8] ! H2Error {
 /// Decodes one RFC 9113 HTTP/2 frame from `data[offset..]`, enforcing `maxFrameSize`.
 /// Returns `(frame, nextOffset)` (absolute index after the frame) or `.Err(.UnexpectedEof)` if more bytes are needed.
 pub fun DecodeH2FrameAt(data: List[U8], offset: I64, maxFrameSize: I64) -> struct(H2Frame, I64) ! H2Error {
-	if offset < 0 || offset > data.Len() { return .Err(.UnexpectedEof) }
+	if offset < 0 || offset > data.Len() {
+		return .Err(.UnexpectedEof)
+	}
 	let avail = data.Len() - offset
-	if avail < H2_FRAME_HEADER_LEN { return .Err(.UnexpectedEof) }
+	if avail < H2_FRAME_HEADER_LEN {
+		return .Err(.UnexpectedEof)
+	}
 	let payloadLen = ReadU24BE(data, offset)
-	let limit = if maxFrameSize > 0 { maxFrameSize } else { H2_DEFAULT_MAX_FRAME_SIZE }
+	let limit = if maxFrameSize > 0 {
+		maxFrameSize
+	} else {
+		H2_DEFAULT_MAX_FRAME_SIZE
+	}
 	if payloadLen > limit {
 		return .Err(.FrameSizeError("frame payload " + payloadLen.ToString() + " exceeds max " + limit.ToString()))
 	}
 	let totalLen = H2_FRAME_HEADER_LEN + payloadLen
-	if avail < totalLen { return .Err(.UnexpectedEof) }
+	if avail < totalLen {
+		return .Err(.UnexpectedEof)
+	}
 	let frameType = H2FrameType.FromU8(data[offset + 3])
 	let flags = data[offset + 4]
 	let streamId = ReadU32BE(data, offset + 5) & 0x7FFFFFFFu32
@@ -53,7 +63,9 @@ pub fun ExtractDataPayload(frame: H2Frame) -> List[U8] ! H2Error {
 	if frame.streamId == 0u32 {
 		return .Err(.ProtocolError("DATA frame MUST NOT use stream 0"))
 	}
-	if !frame.HasFlag(H2_FLAG_PADDED) { return .Ok(frame.payload) }
+	if !frame.HasFlag(H2_FLAG_PADDED) {
+		return .Ok(frame.payload)
+	}
 	if frame.payload.Len() == 0 {
 		return .Err(.ProtocolError("PADDED DATA frame missing pad length"))
 	}
@@ -182,7 +194,7 @@ pub fun ParsePriorityPayload(frame: H2Frame) -> H2PriorityInfo ! H2Error {
 		return .Err(.FrameSizeError("PRIORITY payload length must be 5"))
 	}
 	let rawDep = ReadU32BE(frame.payload, 0)
-	let exclusive = rawDep & 0x80000000u32 != 0u32
+	let exclusive = (rawDep & 0x80000000u32) != 0u32
 	let dep = rawDep & 0x7FFFFFFFu32
 	if dep == frame.streamId {
 		return .Err(.ProtocolError("PRIORITY frame self-dependency"))
@@ -272,7 +284,8 @@ def H2HeaderAssembler {
 					return .Err(.ProtocolError("CONTINUATION stream ID mismatch"))
 				}
 				if self.continuationCount >= H2_MAX_CONTINUATION_FRAMES {
-					return .Err(.ProtocolError("too many CONTINUATION frames for header block (limit " + H2_MAX_CONTINUATION_FRAMES.ToString() + ")"))
+					return .Err(.ProtocolError("too many CONTINUATION frames for header block (limit " +
+						H2_MAX_CONTINUATION_FRAMES.ToString() + ")"))
 				}
 				if frame.payload.Len() > H2_MAX_HEADER_BLOCK_BYTES - self.buf.Len() {
 					return .Err(.ProtocolError("header block exceeds " + H2_MAX_HEADER_BLOCK_BYTES.ToString() + " byte limit"))
@@ -319,7 +332,11 @@ def H2StreamState {
 		match self {
 			.Idle => .Ok(if endStream { .HalfClosedLocal } else { .Open })
 			.Open => .Ok(if endStream { .HalfClosedLocal } else { .Open })
-			.HalfClosedRemote => .Ok(if endStream { .Closed } else { .HalfClosedRemote })
+			.HalfClosedRemote => .Ok(if endStream {
+				.Closed
+			} else {
+				.HalfClosedRemote
+			})
 			.HalfClosedLocal => .Err(.ProtocolError("cannot send HEADERS on half-closed(local) stream"))
 			.Closed => .Err(.ProtocolError("cannot send HEADERS on closed stream"))
 		}
@@ -342,7 +359,11 @@ def H2StreamState {
 	pub fun OnSendData(self, endStream: Bool) -> H2StreamState ! H2Error {
 		match self {
 			.Open => .Ok(if endStream { .HalfClosedLocal } else { .Open })
-			.HalfClosedRemote => .Ok(if endStream { .Closed } else { .HalfClosedRemote })
+			.HalfClosedRemote => .Ok(if endStream {
+				.Closed
+			} else {
+				.HalfClosedRemote
+			})
 			_ => .Err(.ProtocolError("cannot send DATA in current stream state"))
 		}
 	}
@@ -415,12 +436,12 @@ def H2FlowControl {
 
 	pub fun AvailableSendWindow(self, streamId: U32) -> I64 {
 		let sw = self.StreamSendWindow(streamId)
-		let avail = if self.connSendWindow < sw { self.connSendWindow } else { sw }
-		if avail > 0 {
-			avail
+		let avail = if self.connSendWindow < sw {
+			self.connSendWindow
 		} else {
-			0
+			sw
 		}
+		if avail > 0 { avail } else { 0 }
 	}
 
 	/// Adjusts all tracked stream send windows when the peer updates `SETTINGS_INITIAL_WINDOW_SIZE` (RFC 9113 §6.9.2).
@@ -471,7 +492,9 @@ def H2FlowControl {
 	/// Consumes `bytes` from both connection and stream send windows when transmitting `DATA`.
 
 	pub fun ConsumeSendWindow(var self, streamId: U32, bytes: I64) -> Unit ! H2Error {
-		if bytes <= 0 { return .Ok(.()) }
+		if bytes <= 0 {
+			return .Ok(.())
+		}
 		self.EnsureStream(streamId)
 		let sw = self.streamSendWindows.GetOr(streamId, self.peerInitialWindowSize)
 		if bytes > self.connSendWindow || bytes > sw {
@@ -486,7 +509,9 @@ def H2FlowControl {
 	/// Returns `(connWindowUpdateIncrement, streamWindowUpdateIncrement)` whenever auto-replenishment is triggered.
 
 	pub fun ConsumeRecvWindow(var self, streamId: U32, bytes: I64) -> struct(I64, I64) ! H2Error {
-		if bytes <= 0 { return .Ok(.(0, 0)) }
+		if bytes <= 0 {
+			return .Ok(.(0, 0))
+		}
 		self.EnsureStream(streamId)
 		if bytes > self.connRecvWindow {
 			return .Err(.FlowControlError("connection receive window exceeded"))
@@ -512,6 +537,40 @@ def H2FlowControl {
 			self.streamRecvWindows.Set(streamId, nextSw + streamInc)
 		}
 		.Ok(.(connInc, streamInc))
+	}
+
+	/// Consumes `bytes` from both connection and stream receive windows without auto-replenishing.
+	/// Used by `H2RawSession` so `WINDOW_UPDATE` frames are emitted only as application reads drain data.
+	pub fun ConsumeRecvWindowOnly(var self, streamId: U32, bytes: I64) -> Unit ! H2Error {
+		if bytes <= 0 {
+			return .Ok(.())
+		}
+		self.EnsureStream(streamId)
+		if bytes > self.connRecvWindow {
+			return .Err(.FlowControlError("connection receive window exceeded"))
+		}
+		let sw = self.streamRecvWindows.GetOr(streamId, self.localInitialWindowSize)
+		if bytes > sw {
+			return .Err(.FlowControlError("stream receive window exceeded"))
+		}
+		self.connRecvWindow -= bytes
+		self.streamRecvWindows.Set(streamId, sw - bytes)
+		.Ok(.())
+	}
+
+	/// Credits `increment` bytes back to the connection receive window after sending `WINDOW_UPDATE(0)`.
+	pub fun CreditConnRecvWindow(var self, increment: I64) {
+		if increment > 0 {
+			self.connRecvWindow += increment
+		}
+	}
+
+	/// Credits `increment` bytes back to a stream receive window after sending `WINDOW_UPDATE(streamId)`.
+	pub fun CreditStreamRecvWindow(var self, streamId: U32, increment: I64) {
+		if increment > 0 && self.streamRecvWindows.Has(streamId) {
+			let cur = self.streamRecvWindows.GetOr(streamId, self.localInitialWindowSize)
+			self.streamRecvWindows.Set(streamId, cur + increment)
+		}
 	}
 }
 

@@ -1,0 +1,911 @@
+//! General-purpose bidirectional RFC 9113 HTTP/2 raw stream facade (`H2RawSession` & `H2RawStream`),
+//! decoupled from 5-byte `application/grpc` framing, with strict connection-level and stream-level
+//! `WINDOW_UPDATE` flow control and backpressure.
+
+@file:When(BuildTarget.HAS_NET)
+
+import std.io
+import std.net
+
+/// Snapshot of RFC 9113 connection-level and stream-level flow-control state and `WINDOW_UPDATE` counts.
+pub struct H2FlowStats {
+	pub connSendWindow: I64
+	pub connRecvWindow: I64
+	pub streamSendWindow: I64
+	pub streamRecvWindow: I64
+	pub connWindowUpdatesSent: I64
+	pub streamWindowUpdatesSent: I64
+	pub connWindowUpdatesRecv: I64
+	pub streamWindowUpdatesRecv: I64
+}
+
+struct H2RawStreamBuffer {
+	streamId: U32
+	method: String
+	scheme: String
+	authority: String
+	path: String
+	requestHeaders: List[HpackHeader]
+	responseStatus: I64
+	responseHeaders: List[HpackHeader]
+	trailers: List[HpackHeader]
+	dataBuf: List[U8]
+	dataPos: I64
+	recvConsumedUnacked: I64
+	localEnded: Bool
+	remoteEnded: Bool
+	rstCode: ?H2ErrorCode
+	seenPeerHeaders: Bool
+}
+
+def H2RawStreamBuffer {
+	fun New(
+		streamId: U32,
+		method: String,
+		scheme: String,
+		authority: String,
+		path: String,
+		requestHeaders: List[HpackHeader]
+	) -> H2RawStreamBuffer {
+		H2RawStreamBuffer{
+			streamId: streamId
+			method: method
+			scheme: scheme
+			authority: authority
+			path: path
+			requestHeaders: requestHeaders
+			responseStatus: 0
+			responseHeaders: []
+			trailers: []
+			dataBuf: []
+			dataPos: 0
+			recvConsumedUnacked: 0
+			localEnded: false
+			remoteEnded: false
+			rstCode: .None
+			seenPeerHeaders: false
+		}
+	}
+
+	fun ReadableLen(self) -> I64 {
+		self.dataBuf.Len() - self.dataPos
+	}
+
+	fun Compact(var self) {
+		let pos = self.dataPos
+		if pos <= 0 {
+			return
+		}
+		let total = self.dataBuf.Len()
+		if pos >= total {
+			self.dataBuf.Clear()
+			self.dataPos = 0
+			return
+		}
+		if pos >= 32768 || pos * 2 >= total {
+			self.dataBuf = SliceListU8(self.dataBuf, pos, total)
+			self.dataPos = 0
+		}
+	}
+}
+
+struct H2RawSessionState {
+	conn: H2Conn
+	nextClientStreamId: U32
+	streams: Map[U32, H2RawStreamBuffer]
+	acceptedQueue: List[U32]
+	acceptedHead: I64
+	goAway: ?H2GoAwayInfo
+	connError: ?H2Error
+	connRecvConsumedUnacked: I64
+	connWindowUpdatesSent: I64
+	streamWindowUpdatesSent: I64
+	connWindowUpdatesRecv: I64
+	streamWindowUpdatesRecv: I64
+}
+
+def H2RawSessionState {
+	fun RecvWindowThreshold(self) -> I64 {
+		let half = self.conn.localSettings.initialWindowSize / 2
+		if half > 0 { half } else { 1 }
+	}
+
+	fun MaybeSendConnWindowUpdate(var self) {
+		let threshold = self.RecvWindowThreshold()
+		if self.connRecvConsumedUnacked >= threshold {
+			let inc = self.connRecvConsumedUnacked
+			if let .Ok(_) = self.conn.SendWindowUpdate(0u32, inc) {
+				self.connRecvConsumedUnacked = 0
+				self.conn.flow.CreditConnRecvWindow(inc)
+				self.connWindowUpdatesSent += 1
+			}
+		}
+	}
+
+	fun MaybeSendStreamWindowUpdate(var self, streamId: U32) {
+		let threshold = self.RecvWindowThreshold()
+		if let .Some(sb) = self.streams.Get(streamId) {
+			var cur = sb
+			let isReset = match cur.rstCode {
+				.Some(_) => true
+				.None => false
+			}
+			if !cur.remoteEnded && !isReset && cur.recvConsumedUnacked >= threshold {
+				let inc = cur.recvConsumedUnacked
+				if let .Ok(_) = self.conn.SendWindowUpdate(streamId, inc) {
+					cur.recvConsumedUnacked = 0
+					self.streams.Set(streamId, cur)
+					self.conn.flow.CreditStreamRecvWindow(streamId, inc)
+					self.streamWindowUpdatesSent += 1
+				}
+			}
+		}
+	}
+
+	fun ReleaseUnreadToConnWindow(var self, streamId: U32) {
+		if let .Some(sb) = self.streams.Get(streamId) {
+			var cur = sb
+			let unread = cur.ReadableLen()
+			if unread > 0 {
+				cur.dataBuf.Clear()
+				cur.dataPos = 0
+				self.streams.Set(streamId, cur)
+				self.connRecvConsumedUnacked += unread
+				self.MaybeSendConnWindowUpdate()
+			}
+		}
+	}
+
+	fun HandleHeadersEvent(var self, sid: U32, hdrs: List[HpackHeader], endStream: Bool) {
+		if let .Some(existing) = self.streams.Get(sid) {
+			var sb = existing
+			if self.conn.isClient && !sb.seenPeerHeaders {
+				sb.seenPeerHeaders = true
+				let split = SplitPseudoHeaders(hdrs)
+				if split.0.Has(":status") {
+					sb.responseStatus = match ParseAsciiInt(split.0.GetOr(":status", "")) {
+						.Some(code) => code
+						.None => 0
+					}
+					sb.responseHeaders = split.1
+				} else {
+					sb.trailers.AppendAll(split.1)
+				}
+			} else {
+				sb.seenPeerHeaders = true
+				sb.trailers.AppendAll(hdrs)
+			}
+			if endStream {
+				sb.remoteEnded = true
+			}
+			self.streams.Set(sid, sb)
+			return
+		}
+		// New peer-initiated stream (server accepting client request).
+		let split = SplitPseudoHeaders(hdrs)
+		var sb = H2RawStreamBuffer.New(
+			sid,
+			split.0.GetOr(":method", ""),
+			split.0.GetOr(":scheme", ""),
+			split.0.GetOr(":authority", ""),
+			split.0.GetOr(":path", ""),
+			split.1
+		)
+		sb.seenPeerHeaders = true
+		sb.remoteEnded = endStream
+		self.streams.Set(sid, sb)
+		self.acceptedQueue.Push(sid)
+	}
+
+	fun HandleDataEvent(var self, sid: U32, payload: List[U8], padBytes: I64, endStream: Bool) {
+		if padBytes > 0 {
+			self.connRecvConsumedUnacked += padBytes
+		}
+		if let .Some(existing) = self.streams.Get(sid) {
+			var sb = existing
+			if payload.Len() > 0 {
+				sb.dataBuf.AppendAll(payload)
+			}
+			if padBytes > 0 {
+				sb.recvConsumedUnacked += padBytes
+			}
+			if endStream {
+				sb.remoteEnded = true
+			}
+			self.streams.Set(sid, sb)
+			if padBytes > 0 {
+				self.MaybeSendConnWindowUpdate()
+				self.MaybeSendStreamWindowUpdate(sid)
+			}
+		} else {
+			// Unknown/closed stream data: release its bytes back to connection window.
+			if payload.Len() > 0 {
+				self.connRecvConsumedUnacked += payload.Len()
+			}
+			self.MaybeSendConnWindowUpdate()
+		}
+	}
+
+	fun HandleRstStreamEvent(var self, sid: U32, code: H2ErrorCode) {
+		if let .Some(existing) = self.streams.Get(sid) {
+			var sb = existing
+			sb.rstCode = .Some(code)
+			sb.remoteEnded = true
+			sb.localEnded = true
+			self.streams.Set(sid, sb)
+			self.ReleaseUnreadToConnWindow(sid)
+		}
+	}
+
+	fun HandleGoAwayEvent(var self, lastSid: U32, code: H2ErrorCode, dbg: String) {
+		self.goAway = .Some(H2GoAwayInfo{ lastStreamId: lastSid; errorCode: code; debugData: dbg })
+	}
+
+	fun DrainOnePendingEvent(var self) -> Bool ! H2Error {
+		if self.conn.pendingEventHead >= self.conn.pendingEvents.Len() {
+			return .Ok(false)
+		}
+		let ev = self.conn.pendingEvents[self.conn.pendingEventHead]
+		self.conn.pendingEventHead += 1
+		if self.conn.pendingEventHead >= self.conn.pendingEvents.Len() {
+			self.conn.pendingEvents.Clear()
+			self.conn.pendingEventHead = 0
+		}
+		match ev {
+			.Headers(sid, hdrs, endStream) => self.HandleHeadersEvent(sid, hdrs, endStream)
+			.Data(sid, payload, endStream) => {
+				self.HandleDataEvent(sid, payload, 0, endStream)
+			}
+			.RstStream(sid, code) => {
+				self.HandleRstStreamEvent(sid, code)
+			}
+			.GoAway(lastSid, code, dbg) => self.HandleGoAwayEvent(lastSid, code, dbg)
+		}
+		.Ok(true)
+	}
+
+	/// Reads and processes one wire frame from the underlying transport with strict RFC 9113
+	/// flow control (receive windows are decremented on wire receipt and replenished only when
+	/// `ReadData` consumes buffered bytes).
+	fun PumpOneFrame(var self) -> Unit ! H2Error {
+		if try self.DrainOnePendingEvent() {
+			return .Ok(.())
+		}
+		let frame = match self.conn.ReadRawFrame() {
+			.Ok(f) => f
+			.Err(e) => {
+				self.connError = .Some(e)
+				return .Err(e)
+			}
+		}
+		if self.conn.assembler.IsInProgress() {
+			let assembled = try self.conn.assembler.Feed(frame)
+			if let .Some(done) = assembled {
+				let evOpt = try self.conn.FinalizeAssembledHeaders(done)
+				if let .Some(ev) = evOpt {
+					match ev {
+						.Headers(sid, hdrs, endStream) => self.HandleHeadersEvent(sid, hdrs, endStream)
+						_ => {}
+					}
+				}
+			}
+			return .Ok(.())
+		}
+		match frame.frameType {
+			.Headers => {
+				let assembled = try self.conn.assembler.Feed(frame)
+				if let .Some(done) = assembled {
+					let evOpt = try self.conn.FinalizeAssembledHeaders(done)
+					if let .Some(ev) = evOpt {
+						match ev {
+							.Headers(sid, hdrs, endStream) => self.HandleHeadersEvent(sid, hdrs, endStream)
+							_ => {}
+						}
+					}
+				}
+			}
+			.Continuation => {
+				_ = try self.conn.assembler.Feed(frame)
+			}
+			.Data => {
+				let rawLen = frame.payload.Len()
+				let payload = try ExtractDataPayload(frame)
+				let endStream = frame.HasFlag(H2_FLAG_END_STREAM)
+				let curState = self.conn.GetStreamState(frame.streamId)
+				let nextState = try curState.OnRecvData(endStream)
+				_ = try self.conn.flow.ConsumeRecvWindowOnly(frame.streamId, rawLen)
+				self.conn.SetStreamState(frame.streamId, nextState)
+				let padBytes = rawLen - payload.Len()
+				self.HandleDataEvent(frame.streamId, payload, padBytes, endStream)
+			}
+			.Settings => {
+				let entries = try ParseSettingsPayload(frame)
+				if !frame.HasFlag(H2_FLAG_ACK) {
+					let prevInitWin = self.conn.peerSettings.initialWindowSize
+					_ = try self.conn.peerSettings.Apply(entries)
+					if self.conn.peerSettings.initialWindowSize != prevInitWin {
+						_ = try self.conn.flow.OnPeerInitialWindowSize(self.conn.peerSettings.initialWindowSize)
+					}
+					self.conn.encoder.SetMaxTableSize(self.conn.peerSettings.headerTableSize)
+					_ = try self.conn.SendFrame(H2Frame.SettingsAck())
+				}
+			}
+			.Ping => {
+				let opaque = try ParsePingPayload(frame)
+				if !frame.HasFlag(H2_FLAG_ACK) {
+					_ = try self.conn.SendFrame(H2Frame.Ping(opaque, true))
+				}
+			}
+			.WindowUpdate => {
+				let inc = try ParseWindowUpdatePayload(frame)
+				_ = try self.conn.flow.ApplySendWindowUpdate(frame.streamId, inc)
+				if frame.streamId == 0u32 {
+					self.connWindowUpdatesRecv += 1
+				} else {
+					self.streamWindowUpdatesRecv += 1
+				}
+			}
+			.RstStream => {
+				let code = try ParseRstStreamPayload(frame)
+				self.conn.SetStreamState(frame.streamId, .Closed)
+				self.HandleRstStreamEvent(frame.streamId, code)
+			}
+			.GoAway => {
+				let info = try ParseGoAwayPayload(frame)
+				self.HandleGoAwayEvent(info.lastStreamId, info.errorCode, info.debugData)
+			}
+			.Priority => {
+				_ = try ParsePriorityPayload(frame)
+			}
+			.PushPromise => {
+				return .Err(.ProtocolError("PUSH_PROMISE is disabled"))
+			}
+			.Unknown(_) => {}
+		}
+		.Ok(.())
+	}
+
+	fun PopAcceptedStreamId(var self) -> ?U32 {
+		if self.acceptedHead >= self.acceptedQueue.Len() {
+			return .None
+		}
+		let sid = self.acceptedQueue[self.acceptedHead]
+		self.acceptedHead += 1
+		if self.acceptedHead >= self.acceptedQueue.Len() {
+			self.acceptedQueue.Clear()
+			self.acceptedHead = 0
+		} else if self.acceptedHead >= 64 && self.acceptedHead * 2 >= self.acceptedQueue.Len() {
+			let total = self.acceptedQueue.Len()
+			let rem: List[U32] = List[U32].WithCapacity(total - self.acceptedHead)
+			rem.AppendSlice(self.acceptedQueue[self.acceptedHead..total])
+			self.acceptedQueue = rem
+			self.acceptedHead = 0
+		}
+		.Some(sid)
+	}
+
+	fun BuildFlowStats(self, streamId: U32) -> H2FlowStats {
+		let sSend = if streamId == 0u32 {
+			0
+		} else {
+			self.conn.flow.StreamSendWindow(streamId)
+		}
+		let sRecv = if streamId == 0u32 {
+			0
+		} else {
+			self.conn.flow.StreamRecvWindow(streamId)
+		}
+		H2FlowStats{
+			connSendWindow: self.conn.flow.connSendWindow
+			connRecvWindow: self.conn.flow.connRecvWindow
+			streamSendWindow: sSend
+			streamRecvWindow: sRecv
+			connWindowUpdatesSent: self.connWindowUpdatesSent
+			streamWindowUpdatesSent: self.streamWindowUpdatesSent
+			connWindowUpdatesRecv: self.connWindowUpdatesRecv
+			streamWindowUpdatesRecv: self.streamWindowUpdatesRecv
+		}
+	}
+}
+
+/// Shared RFC 9113 HTTP/2 session managing multiplexed bidirectional `H2RawStream`s over a `Transport`.
+pub struct H2RawSession {
+	state: Mutex[H2RawSessionState]
+}
+
+/// General-purpose bidirectional RFC 9113 HTTP/2 raw stream (no 5-byte `application/grpc` framing).
+///
+/// Supports arbitrary byte-stream `WriteData` / `ReadData`, response headers, and `SendTrailers`,
+/// strictly honoring RFC 9113 connection-level and stream-level `WINDOW_UPDATE` flow control.
+pub struct H2RawStream {
+	session: H2RawSession
+	pub streamId: U32
+	pub method: String
+	pub scheme: String
+	pub authority: String
+	pub path: String
+	pub headers: List[HpackHeader]
+}
+
+fun CloneHeadersList(src: List[HpackHeader]) -> List[HpackHeader] {
+	let out: List[HpackHeader] = List[HpackHeader].WithCapacity(src.Len())
+	out.AppendAll(src)
+	out
+}
+
+def H2RawSession {
+	/// Wraps an already-handshaked `H2Conn` into an `H2RawSession`.
+	pub fun New(conn: H2Conn) -> H2RawSession {
+		let init = H2RawSessionState{
+			conn: conn
+			nextClientStreamId: 1u32
+			streams: [:]
+			acceptedQueue: []
+			acceptedHead: 0
+			goAway: .None
+			connError: .None
+			connRecvConsumedUnacked: 0
+			connWindowUpdatesSent: 0
+			streamWindowUpdatesSent: 0
+			connWindowUpdatesRecv: 0
+			streamWindowUpdatesRecv: 0
+		}
+		H2RawSession{ state: Mutex[H2RawSessionState].New(init) }
+	}
+
+	/// Performs a client HTTP/2 prior-knowledge (`h2c`) handshake over TCP and returns an `H2RawSession`.
+	pub fun ClientHandshake(stream: net.TcpStream) -> H2RawSession ! H2Error {
+		let conn = try H2Conn.ClientHandshake(stream)
+		.Ok(H2RawSession.New(conn))
+	}
+
+	/// Performs a client HTTP/2 handshake over `transport` (`Plain`, `Tls`, `StdTls`, or `Custom`).
+	pub fun ClientHandshakeTransport(transport: Transport) -> H2RawSession ! H2Error {
+		let conn = try H2Conn.ClientHandshakeTransport(transport)
+		.Ok(H2RawSession.New(conn))
+	}
+
+	/// Performs a server HTTP/2 prior-knowledge (`h2c`) handshake over TCP and returns an `H2RawSession`.
+	pub fun ServerHandshake(stream: net.TcpStream) -> H2RawSession ! H2Error {
+		let conn = try H2Conn.ServerHandshake(stream)
+		.Ok(H2RawSession.New(conn))
+	}
+
+	/// Performs a server HTTP/2 handshake over `transport` (`Plain`, `Tls`, `StdTls`, or `Custom`).
+	pub fun ServerHandshakeTransport(transport: Transport) -> H2RawSession ! H2Error {
+		let conn = try H2Conn.ServerHandshakeTransport(transport)
+		.Ok(H2RawSession.New(conn))
+	}
+
+	/// Opens a new bidirectional raw HTTP/2 stream with `:scheme` inferred from the transport (`https` for TLS, `http` otherwise).
+	pub fun OpenRawStream(
+		var self,
+		method: String,
+		path: String,
+		authority: String,
+		headers: List[HpackHeader]
+	) -> H2RawStream ! H2Error {
+		let scheme = self.state.With((st) => {
+			if (*st).conn.stream.IsTls() {
+				"https"
+			} else {
+				"http"
+			}
+		})
+		self.OpenRawStreamWithScheme(scheme, method, path, authority, headers)
+	}
+
+	/// Opens a new bidirectional raw HTTP/2 stream with an explicit `:scheme` pseudo-header.
+	pub fun OpenRawStreamWithScheme(
+		var self,
+		scheme: String,
+		method: String,
+		path: String,
+		authority: String,
+		headers: List[HpackHeader]
+	) -> H2RawStream ! H2Error {
+		let sess = *self
+		let res: H2RawStream ! H2Error = self.state.With((st) => {
+			if (*st).conn.closed {
+				return .Err(.IoError("connection is closed"))
+			}
+			var nextSid = (*st).nextClientStreamId
+			let sid = try AllocateClientStreamId(var nextSid)
+			(*st).nextClientStreamId = nextSid
+
+			let allHeaders: List[HpackHeader] = List[HpackHeader].WithCapacity(4 + headers.Len())
+			allHeaders.Push(HpackHeader.New(":method", method))
+			allHeaders.Push(HpackHeader.New(":scheme", scheme))
+			allHeaders.Push(HpackHeader.New(":path", path))
+			if authority.Len() > 0 {
+				allHeaders.Push(HpackHeader.New(":authority", authority))
+			}
+			allHeaders.AppendAll(headers)
+			_ = try (*st).conn.SendHeaders(sid, allHeaders, false)
+
+			let hdrCopy = CloneHeadersList(headers)
+			let sb = H2RawStreamBuffer.New(sid, method, scheme, authority, path, hdrCopy)
+			(*st).streams.Set(sid, sb)
+			.Ok(H2RawStream{
+				session: sess
+				streamId: sid
+				method: method
+				scheme: scheme
+				authority: authority
+				path: path
+				headers: CloneHeadersList(headers)
+			})
+		})
+
+		res
+	}
+
+	/// Waits for and accepts the next peer-initiated raw HTTP/2 stream.
+	pub fun AcceptRawStream(var self) -> H2RawStream ! H2Error {
+		let sess = *self
+		let res: H2RawStream ! H2Error = self.state.With((st) => {
+			for {
+				if let .Some(sid) = (*st).PopAcceptedStreamId() {
+					if let .Some(sb) = (*st).streams.Get(sid) {
+						return .Ok(H2RawStream{
+							session: sess
+							streamId: sid
+							method: sb.method
+							scheme: sb.scheme
+							authority: sb.authority
+							path: sb.path
+							headers: CloneHeadersList(sb.requestHeaders)
+						})
+					}
+				}
+				if let .Some(ga) = (*st).goAway {
+					return .Err(.GoAwayReceived(ga.lastStreamId, ga.errorCode, ga.debugData))
+				}
+				if let .Some(err) = (*st).connError {
+					return .Err(err)
+				}
+				_ = try (*st).PumpOneFrame()
+			}
+			.Err(.UnexpectedEof)
+		})
+		res
+	}
+
+	/// Returns a snapshot of connection-level flow-control windows and `WINDOW_UPDATE` counts.
+	pub fun FlowStats(self) -> H2FlowStats {
+		self.state.With((st) => { (*st).BuildFlowStats(0u32) })
+	}
+
+	/// Updates the underlying transport read timeout in milliseconds.
+	pub fun SetReadTimeoutMs(var self, ms: I64) {
+		self.state.With((st) => { (*st).conn.SetReadTimeoutMs(ms) })
+	}
+
+	/// Updates the underlying transport write timeout in milliseconds.
+	pub fun SetWriteTimeoutMs(var self, ms: I64) {
+		self.state.With((st) => { (*st).conn.SetWriteTimeoutMs(ms) })
+	}
+
+	/// Sends a `GOAWAY` frame announcing graceful or error shutdown.
+	pub fun SendGoAway(var self, lastStreamId: U32, code: H2ErrorCode, debugData: String) -> Unit ! H2Error {
+		self.state.With((st) => { (*st).conn.SendGoAway(lastStreamId, code, debugData) })
+	}
+
+	/// Returns `true` if the underlying HTTP/2 connection is closed.
+	pub fun IsClosed(self) -> Bool {
+		self.state.With((st) => { (*st).conn.closed })
+	}
+
+	/// Closes the underlying HTTP/2 connection (idempotent).
+	pub fun Close(var self) {
+		self.state.With((st) => { (*st).conn.Close() })
+	}
+}
+
+def H2RawStream {
+	/// Sends response `:status` and regular `headers` on a server-accepted raw stream.
+	pub fun SendResponseHeaders(var self, status: I64, headers: List[HpackHeader], endStream: Bool) -> Unit ! H2Error {
+		let sid = self.streamId
+		let allHeaders: List[HpackHeader] = List[HpackHeader].WithCapacity(1 + headers.Len())
+		allHeaders.Push(HpackHeader.New(":status", status.ToString()))
+		allHeaders.AppendAll(headers)
+		self.session.state.With((st) => {
+			_ = try (*st).conn.SendHeaders(sid, allHeaders, endStream)
+			if endStream {
+				if let .Some(existing) = (*st).streams.Get(sid) {
+					var sb = existing
+					sb.localEnded = true
+					(*st).streams.Set(sid, sb)
+				}
+			}
+			.Ok(.())
+		})
+	}
+
+	/// Sends raw HPACK `headers` on this stream with optional `END_STREAM`.
+	pub fun SendHeaders(var self, headers: List[HpackHeader], endStream: Bool) -> Unit ! H2Error {
+		let sid = self.streamId
+		self.session.state.With((st) => {
+			_ = try (*st).conn.SendHeaders(sid, headers, endStream)
+			if endStream {
+				if let .Some(existing) = (*st).streams.Get(sid) {
+					var sb = existing
+					sb.localEnded = true
+					(*st).streams.Set(sid, sb)
+				}
+			}
+			.Ok(.())
+		})
+	}
+
+	/// Sends `data` bytes on this stream, splitting across `MAX_FRAME_SIZE` chunks and strictly
+	/// honoring RFC 9113 connection-level and stream-level `WINDOW_UPDATE` flow control.
+	pub fun WriteData(var self, data: Slice[U8], endStream: Bool) -> Unit ! H2Error {
+		let sid = self.streamId
+		let payload = List[U8].WithCapacity(data.Len())
+		if data.Len() > 0 {
+			payload.AppendSlice(data)
+		}
+		self.session.state.With((st) => {
+			if (*st).conn.closed {
+				return .Err(.IoError("connection is closed"))
+			}
+			if let .Some(sb) = (*st).streams.Get(sid) {
+				if let .Some(code) = sb.rstCode {
+					return .Err(.RstStreamReceived(sid, code))
+				}
+			}
+			let curState = (*st).conn.GetStreamState(sid)
+			let nextState = try curState.OnSendData(endStream)
+			(*st).conn.flow.EnsureStream(sid)
+
+			let total = payload.Len()
+			if total == 0 {
+				if endStream {
+					_ = try (*st).conn.SendFrame(H2Frame.Data(sid, [], true))
+				}
+				(*st).conn.SetStreamState(sid, nextState)
+				if endStream {
+					if let .Some(existing) = (*st).streams.Get(sid) {
+						var sb = existing
+						sb.localEnded = true
+						(*st).streams.Set(sid, sb)
+					}
+				}
+				return .Ok(.())
+			}
+
+			var offset: I64 = 0
+			for offset < total {
+				for (*st).conn.flow.AvailableSendWindow(sid) <= 0 {
+					if let .Some(sb) = (*st).streams.Get(sid) {
+						if let .Some(code) = sb.rstCode {
+							return .Err(.RstStreamReceived(sid, code))
+						}
+					}
+					if let .Some(ga) = (*st).goAway {
+						return .Err(.GoAwayReceived(ga.lastStreamId, ga.errorCode, ga.debugData))
+					}
+					_ = try (*st).PumpOneFrame()
+					if let .Some(sb) = (*st).streams.Get(sid) {
+						if let .Some(code) = sb.rstCode {
+							return .Err(.RstStreamReceived(sid, code))
+						}
+					}
+				}
+				let maxFrag = if (*st).conn.peerSettings.maxFrameSize > 0 {
+					(*st).conn.peerSettings.maxFrameSize
+				} else {
+					H2_DEFAULT_MAX_FRAME_SIZE
+				}
+				let rem = total - offset
+				let avail = (*st).conn.flow.AvailableSendWindow(sid)
+				var chunkLen = rem
+				if chunkLen > maxFrag {
+					chunkLen = maxFrag
+				}
+				if chunkLen > avail {
+					chunkLen = avail
+				}
+				let isLast = offset + chunkLen >= total
+				let chunk = List[U8].WithCapacity(chunkLen)
+				chunk.AppendSlice(payload[offset..offset + chunkLen])
+				_ = try (*st).conn.flow.ConsumeSendWindow(sid, chunkLen)
+				_ = try (*st).conn.SendFrame(H2Frame.Data(sid, chunk, endStream && isLast))
+				offset += chunkLen
+			}
+			(*st).conn.SetStreamState(sid, nextState)
+			if endStream {
+				if let .Some(existing) = (*st).streams.Get(sid) {
+					var sb = existing
+					sb.localEnded = true
+					(*st).streams.Set(sid, sb)
+				}
+			}
+			.Ok(.())
+		})
+	}
+
+	/// Reads up to `max` decoded `DATA` bytes from this stream, returning an empty `List[U8]` on clean `END_STREAM`.
+	///
+	/// Consumed bytes trigger RFC 9113 connection-level and stream-level `WINDOW_UPDATE` replenishment
+	/// once the receive threshold is reached, providing genuine receiver-driven backpressure.
+	pub fun ReadData(var self, max: I64) -> List[U8] ! H2Error {
+		if max < 0 {
+			return .Err(.ProtocolError("ReadData: negative max read size"))
+		}
+		if max == 0 {
+			return .Ok([])
+		}
+		let sid = self.streamId
+		self.session.state.With((st) => {
+			for {
+				let sbOpt = (*st).streams.Get(sid)
+				let sb = match sbOpt {
+					.Some(b) => b
+					.None => return .Err(.StreamClosed(sid))
+				}
+				if let .Some(code) = sb.rstCode {
+					return .Err(.RstStreamReceived(sid, code))
+				}
+				let avail = sb.ReadableLen()
+				if avail > 0 {
+					let take = if avail < max { avail } else { max }
+					let out = List[U8].WithCapacity(take)
+					out.AppendSlice(sb.dataBuf[sb.dataPos..sb.dataPos + take])
+					var updated = sb
+					updated.dataPos += take
+					updated.Compact()
+					updated.recvConsumedUnacked += take
+					(*st).streams.Set(sid, updated)
+					(*st).connRecvConsumedUnacked += take
+					(*st).MaybeSendConnWindowUpdate()
+					(*st).MaybeSendStreamWindowUpdate(sid)
+					return .Ok(out)
+				}
+				if sb.remoteEnded {
+					return .Ok([])
+				}
+				if let .Some(ga) = (*st).goAway {
+					return .Err(.GoAwayReceived(ga.lastStreamId, ga.errorCode, ga.debugData))
+				}
+				if let .Some(err) = (*st).connError {
+					return .Err(err)
+				}
+				_ = try (*st).PumpOneFrame()
+			}
+			.Ok([])
+		})
+	}
+
+	/// Sends trailing `HEADERS` with `END_STREAM = true`, rejecting pseudo-headers per RFC 9113 §8.1.
+	pub fun SendTrailers(var self, headers: List[HpackHeader]) -> Unit ! H2Error {
+		_ = try ValidateH2Headers(headers, false, true)
+		self.SendHeaders(headers, true)
+	}
+
+	/// Sends a `RST_STREAM` frame for this stream and releases any unread buffered bytes back to the connection window.
+	pub fun Reset(var self, code: H2ErrorCode) -> Unit ! H2Error {
+		let sid = self.streamId
+		self.session.state.With((st) => {
+			(*st).ReleaseUnreadToConnWindow(sid)
+			if let .Some(existing) = (*st).streams.Get(sid) {
+				var sb = existing
+				sb.localEnded = true
+				sb.remoteEnded = true
+				(*st).streams.Set(sid, sb)
+			}
+			(*st).conn.SendRstStream(sid, code)
+		})
+	}
+
+	/// Returns the HTTP `:status` received in peer response headers (`0` if not yet received).
+	pub fun ResponseStatus(self) -> I64 {
+		let sid = self.streamId
+		self.session.state.With((st) => {
+			match (*st).streams.Get(sid) {
+				.Some(sb) => sb.responseStatus
+				.None => 0
+			}
+		})
+	}
+
+	/// Returns a copy of the peer response headers received on this stream.
+	pub fun ResponseHeaders(self) -> List[HpackHeader] {
+		let sid = self.streamId
+		self.session.state.With((st) => {
+			match (*st).streams.Get(sid) {
+				.Some(sb) => CloneHeadersList(sb.responseHeaders)
+				.None => []
+			}
+		})
+	}
+
+	/// Returns a copy of the trailing headers received from the peer on this stream.
+	pub fun Trailers(self) -> List[HpackHeader] {
+		let sid = self.streamId
+		self.session.state.With((st) => {
+			match (*st).streams.Get(sid) {
+				.Some(sb) => CloneHeadersList(sb.trailers)
+				.None => []
+			}
+		})
+	}
+
+	/// Returns `true` once this side has sent `END_STREAM` (or reset the stream).
+	pub fun IsLocalEnded(self) -> Bool {
+		let sid = self.streamId
+		self.session.state.With((st) => {
+			match (*st).streams.Get(sid) {
+				.Some(sb) => sb.localEnded
+				.None => true
+			}
+		})
+	}
+
+	/// Returns `true` once the peer has sent `END_STREAM` (or reset the stream).
+	pub fun IsRemoteEnded(self) -> Bool {
+		let sid = self.streamId
+		self.session.state.With((st) => {
+			match (*st).streams.Get(sid) {
+				.Some(sb) => sb.remoteEnded
+				.None => true
+			}
+		})
+	}
+
+	/// Returns a snapshot of connection and stream flow-control windows and `WINDOW_UPDATE` counts.
+	pub fun FlowStats(self) -> H2FlowStats {
+		let sid = self.streamId
+		self.session.state.With((st) => { (*st).BuildFlowStats(sid) })
+	}
+
+	/// Releases buffered receive bytes back to the connection window; if both ends are closed, removes stream state.
+	pub fun Close(var self) {
+		let sid = self.streamId
+		self.session.state.With((st) => {
+			(*st).ReleaseUnreadToConnWindow(sid)
+			if let .Some(sb) = (*st).streams.Get(sid) {
+				if sb.localEnded && sb.remoteEnded {
+					_ = (*st).streams.Delete(sid)
+				}
+			}
+		})
+	}
+}
+
+fun H2ErrorToIoError(err: H2Error) -> io.IoError {
+	match err {
+		.UnexpectedEof => io.IoError.New(.UnexpectedEof, err.Message())
+		.RstStreamReceived(_, _) => io.IoError.New(.ConnectionReset, err.Message())
+		.GoAwayReceived(_, _, _) => io.IoError.New(.BrokenPipe, err.Message())
+		.StreamClosed(_) => io.IoError.New(.BrokenPipe, err.Message())
+		_ => io.IoError.New(.Other, err.Message())
+	}
+}
+
+def H2RawStream: io.Reader {
+	/// Reads up to `max` bytes from this HTTP/2 stream into `buf`, implementing `std.io.Reader`.
+	pub fun Read(var self, buf: List[U8], max: I64) -> I64 ! io.IoError {
+		match self.ReadData(max) {
+			.Ok(chunk) => {
+				if chunk.Len() == 0 {
+					return .Ok(0)
+				}
+				buf.AppendSlice(chunk.AsSlice())
+				.Ok(chunk.Len())
+			}
+			.Err(e) => .Err(H2ErrorToIoError(e))
+		}
+	}
+}
+
+def H2RawStream: io.Writer {
+	/// Writes `data` as HTTP/2 `DATA` frames (`endStream = false`), implementing `std.io.Writer`.
+	pub fun Write(var self, data: Slice[U8]) -> I64 ! io.IoError {
+		match self.WriteData(data, false) {
+			.Ok(_) => .Ok(data.Len())
+			.Err(e) => .Err(H2ErrorToIoError(e))
+		}
+	}
+}

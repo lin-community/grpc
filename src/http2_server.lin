@@ -92,7 +92,13 @@ def H2Client {
 
 	/// Opens a new HTTP/2 stream by sending pseudo-headers and `extraHeaders`, returning the allocated stream ID.
 
-	pub fun OpenStream(var self, method: String, path: String, extraHeaders: List[HpackHeader], endStream: Bool) -> U32 ! H2Error {
+	pub fun OpenStream(
+		var self,
+		method: String,
+		path: String,
+		extraHeaders: List[HpackHeader],
+		endStream: Bool
+	) -> U32 ! H2Error {
 		let sid = try self.TryNextStreamId()
 		let allHeaders: List[HpackHeader] = List[HpackHeader].WithCapacity(4 + extraHeaders.Len())
 		allHeaders.Push(HpackHeader.New(":method", method))
@@ -107,7 +113,13 @@ def H2Client {
 	/// Starts an HTTP/2 request (sending headers + optional body) without blocking for the response,
 	/// returning its stream ID for concurrent multiplexing via `CollectResponses`.
 
-	pub fun StartRequest(var self, method: String, path: String, extraHeaders: List[HpackHeader], body: List[U8]) -> U32 ! H2Error {
+	pub fun StartRequest(
+		var self,
+		method: String,
+		path: String,
+		extraHeaders: List[HpackHeader],
+		body: List[U8]
+	) -> U32 ! H2Error {
 		let hasBody = body.Len() > 0
 		let sid = try self.OpenStream(method, path, extraHeaders, !hasBody)
 		if hasBody {
@@ -161,7 +173,9 @@ def H2Client {
 					}
 				}
 				.RstStream(sid, code) => {
-					if wanted.Has(sid) { return .Err(.RstStreamReceived(sid, code)) }
+					if wanted.Has(sid) {
+						return .Err(.RstStreamReceived(sid, code))
+					}
 				}
 				.GoAway(lastSid, code, dbg) => {
 					return .Err(.GoAwayReceived(lastSid, code, dbg))
@@ -182,7 +196,13 @@ def H2Client {
 
 	/// Sends a single HTTP/2 request and waits for its complete response (including body and trailers).
 
-	pub fun Request(var self, method: String, path: String, extraHeaders: List[HpackHeader], body: List[U8]) -> H2Response ! H2Error {
+	pub fun Request(
+		var self,
+		method: String,
+		path: String,
+		extraHeaders: List[HpackHeader],
+		body: List[U8]
+	) -> H2Response ! H2Error {
 		let sid = try self.StartRequest(method, path, extraHeaders, body)
 		let resMap = try self.CollectResponses([sid])
 		match resMap.Get(sid) {
@@ -241,7 +261,9 @@ def H2Server {
 	/// Binds and listens using full options: plaintext `h2c` by default, or TLS 1.3 with
 	/// mandatory ALPN `"h2"` when `opts.tlsEnabled` is true and `certPem`/`keyPem` are provided.
 	pub fun BindWithOptions(host: String, port: I64, opts: H2ServerOptions) -> H2Server ! H2Error {
-		if !opts.tlsEnabled { return H2Server.BindInternal(host, port, .None) }
+		if !opts.tlsEnabled {
+			return H2Server.BindInternal(host, port, .None)
+		}
 		let cfg = match tls.TlsServerConfig.FromEd25519Pem(opts.certPem, opts.keyPem) {
 			.Ok(c) => c
 			.Err(e) => return .Err(.IoError("invalid TLS server certificate/key PEM: " + e))
@@ -391,7 +413,9 @@ def H2Server {
 					}
 				}
 				.Err(e) => {
-					if self.closed { return .Ok(.()) }
+					if self.closed {
+						return .Ok(.())
+					}
 					return .Err(e)
 				}
 			}

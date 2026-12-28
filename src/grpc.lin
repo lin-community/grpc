@@ -177,8 +177,12 @@ fun StripBase64Padding(s: String) -> String {
 
 fun DecodeGrpcBase64(raw: String) -> List[U8] ! encoding.EncodingError {
 	let rem = raw.Len() % 4
-	if rem == 2 { return encoding.Base64Decode(raw + "==") }
-	if rem == 3 { return encoding.Base64Decode(raw + "=") }
+	if rem == 2 {
+		return encoding.Base64Decode(raw + "==")
+	}
+	if rem == 3 {
+		return encoding.Base64Decode(raw + "=")
+	}
 	encoding.Base64Decode(raw)
 }
 
@@ -187,8 +191,11 @@ fun EndsWithBin(key: String) -> Bool {
 }
 
 fun IsGrpcReservedHeader(name: String) -> Bool {
-	if name.Len() > 0 && name.ByteAt(0) == b':' { return true }
-	name == "content-type" || name == "te" || name == "grpc-status" || name == "grpc-message" || name == "grpc-timeout" || name == "grpc-encoding" || name == "grpc-accept-encoding"
+	if name.Len() > 0 && name.ByteAt(0) == b':' {
+		return true
+	}
+	name == "content-type" || name == "te" || name == "grpc-status" || name == "grpc-message" ||
+		name == "grpc-timeout" || name == "grpc-encoding" || name == "grpc-accept-encoding"
 }
 
 /// Ordered multi-value gRPC request/response metadata supporting ASCII and `-bin` binary (Base64) headers.
@@ -249,7 +256,11 @@ def Metadata {
 
 	pub fun AppendBin(var self, key: String, data: List[U8]) {
 		let norm = AsciiLower(key)
-		let binKey = if EndsWithBin(norm) { norm } else { norm + "-bin" }
+		let binKey = if EndsWithBin(norm) {
+			norm
+		} else {
+			norm + "-bin"
+		}
 		let encoded = StripBase64Padding(encoding.Base64Encode(data.AsSlice()))
 		self.entries.Push(MetadataEntry{ key: binKey; value: encoded })
 	}
@@ -258,7 +269,11 @@ def Metadata {
 
 	pub fun SetBin(var self, key: String, data: List[U8]) {
 		let norm = AsciiLower(key)
-		let binKey = if EndsWithBin(norm) { norm } else { norm + "-bin" }
+		let binKey = if EndsWithBin(norm) {
+			norm
+		} else {
+			norm + "-bin"
+		}
 		let encoded = StripBase64Padding(encoding.Base64Encode(data.AsSlice()))
 		self.Set(binKey, encoded)
 	}
@@ -269,7 +284,9 @@ def Metadata {
 		let norm = AsciiLower(key)
 		var i: I64 = 0
 		for i < self.entries.Len() {
-			if self.entries[i].key == norm { return .Some(self.entries[i].value) }
+			if self.entries[i].key == norm {
+				return .Some(self.entries[i].value)
+			}
 			i += 1
 		}
 		.None
@@ -294,7 +311,11 @@ def Metadata {
 
 	pub fun GetBin(self, key: String) -> ?List[U8] {
 		let norm = AsciiLower(key)
-		let binKey = if EndsWithBin(norm) { norm } else { norm + "-bin" }
+		let binKey = if EndsWithBin(norm) {
+			norm
+		} else {
+			norm + "-bin"
+		}
 		if let .Some(raw) = self.Get(binKey) {
 			if let .Ok(decoded) = DecodeGrpcBase64(raw) {
 				return .Some(decoded)
@@ -307,7 +328,11 @@ def Metadata {
 
 	pub fun GetAllBin(self, key: String) -> List[List[U8]] {
 		let norm = AsciiLower(key)
-		let binKey = if EndsWithBin(norm) { norm } else { norm + "-bin" }
+		let binKey = if EndsWithBin(norm) {
+			norm
+		} else {
+			norm + "-bin"
+		}
 		let rawVals = self.GetAll(binKey)
 		let out: List[List[U8]] = []
 		var i: I64 = 0
@@ -414,7 +439,9 @@ def GrpcError {
 	/// Formats this error as `"grpc(<STATUS>): <message>"`.
 
 	pub fun Format(self) -> String {
-		if self.message.Len() == 0 { return "grpc(" + self.status.Name() + ")" }
+		if self.message.Len() == 0 {
+			return "grpc(" + self.status.Name() + ")"
+		}
 		"grpc(" + self.status.Name() + "): " + self.message
 	}
 }
@@ -430,9 +457,15 @@ def GrpcError: ToString {
 // ============================================================================
 
 fun HexDigitValue(b: U8) -> I64 {
-	if b >= b'0' && b <= b'9' { return (b - b'0') as I64 }
-	if b >= b'a' && b <= b'f' { return (b - b'a') as I64 + 10 }
-	if b >= b'A' && b <= b'F' { return (b - b'A') as I64 + 10 }
+	if b >= b'0' && b <= b'9' {
+		return (b - b'0') as I64
+	}
+	if b >= b'a' && b <= b'f' {
+		return (b - b'a') as I64 + 10
+	}
+	if b >= b'A' && b <= b'F' {
+		return (b - b'A') as I64 + 10
+	}
 	-1
 }
 
@@ -449,7 +482,7 @@ pub fun PercentEncodeGrpcMessage(s: String) -> String {
 			sb.AppendByte(b)
 		} else {
 			sb.AppendByte(b'%')
-			sb.AppendByte(hex.ByteAt(bi >> 4 & 0xF))
+			sb.AppendByte(hex.ByteAt((bi >> 4) & 0xF))
 			sb.AppendByte(hex.ByteAt(bi & 0xF))
 		}
 		i += 1
@@ -468,7 +501,7 @@ pub fun PercentDecodeGrpcMessage(s: String) -> String {
 			let hi = HexDigitValue(s.ByteAt(i + 1))
 			let lo = HexDigitValue(s.ByteAt(i + 2))
 			if hi >= 0 && lo >= 0 {
-				sb.AppendByte((hi << 4 | lo) as U8)
+				sb.AppendByte(((hi << 4) | lo) as U8)
 				i += 3
 				continue
 			}
@@ -493,17 +526,33 @@ const MAX_TIMEOUT_DIGITS_VAL: I64 = 99999999
 /// Formats a timeout duration in nanoseconds into a canonical gRPC `grpc-timeout` header value
 /// (`<1..8 digits><H|M|S|m|u|n>`).
 pub fun FormatGrpcTimeoutNs(nanos: I64) -> String {
-	if nanos <= 0 { return "0n" }
-	if nanos <= MAX_TIMEOUT_DIGITS_VAL { return nanos.ToString() + "n" }
+	if nanos <= 0 {
+		return "0n"
+	}
+	if nanos <= MAX_TIMEOUT_DIGITS_VAL {
+		return nanos.ToString() + "n"
+	}
 	let micros = (nanos + NS_PER_MICRO - 1) / NS_PER_MICRO
-	if micros <= MAX_TIMEOUT_DIGITS_VAL { return micros.ToString() + "u" }
+	if micros <= MAX_TIMEOUT_DIGITS_VAL {
+		return micros.ToString() + "u"
+	}
 	let millis = (nanos + NS_PER_MILLI - 1) / NS_PER_MILLI
-	if millis <= MAX_TIMEOUT_DIGITS_VAL { return millis.ToString() + "m" }
+	if millis <= MAX_TIMEOUT_DIGITS_VAL {
+		return millis.ToString() + "m"
+	}
 	let secs = (nanos + NS_PER_SEC - 1) / NS_PER_SEC
-	if secs <= MAX_TIMEOUT_DIGITS_VAL { return secs.ToString() + "S" }
+	if secs <= MAX_TIMEOUT_DIGITS_VAL {
+		return secs.ToString() + "S"
+	}
 	let mins = (nanos + NS_PER_MIN - 1) / NS_PER_MIN
-	if mins <= MAX_TIMEOUT_DIGITS_VAL { return mins.ToString() + "M" }
+	if mins <= MAX_TIMEOUT_DIGITS_VAL {
+		return mins.ToString() + "M"
+	}
 	let hours = (nanos + NS_PER_HOUR - 1) / NS_PER_HOUR
-	let clamped = if hours > MAX_TIMEOUT_DIGITS_VAL { MAX_TIMEOUT_DIGITS_VAL } else { hours }
+	let clamped = if hours > MAX_TIMEOUT_DIGITS_VAL {
+		MAX_TIMEOUT_DIGITS_VAL
+	} else {
+		hours
+	}
 	clamped.ToString() + "H"
 }

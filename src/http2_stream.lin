@@ -3,7 +3,9 @@ fun HasUppercaseAscii(s: String) -> Bool {
 	var i: I64 = 0
 	for i < s.Len() {
 		let b = s.ByteAt(i)
-		if b >= b'A' && b <= b'Z' { return true }
+		if b >= b'A' && b <= b'Z' {
+			return true
+		}
 		i += 1
 	}
 	false
@@ -11,7 +13,9 @@ fun HasUppercaseAscii(s: String) -> Bool {
 
 /// Validates a single HTTP/2 header field name: non-empty and lowercase-only per RFC 9113 §8.2.
 fun ValidateH2HeaderName(name: String) -> Unit ! H2Error {
-	if name.Len() == 0 { return .Err(.ProtocolError("empty header field name")) }
+	if name.Len() == 0 {
+		return .Err(.ProtocolError("empty header field name"))
+	}
 	if HasUppercaseAscii(name) {
 		return .Err(.ProtocolError("header field name " + name + " contains uppercase characters (must be lowercase)"))
 	}
@@ -49,7 +53,11 @@ pub fun ValidateH2Headers(headers: List[HpackHeader], isResponse: Bool, isTraile
 			if seenPseudo.Has(name) {
 				return .Err(.ProtocolError("duplicate pseudo-header field " + name))
 			}
-			let allowed = if isResponse { name == ":status" } else { name == ":method" || name == ":scheme" || name == ":authority" || name == ":path" }
+			let allowed = if isResponse {
+				name == ":status"
+			} else {
+				name == ":method" || name == ":scheme" || name == ":authority" || name == ":path"
+			}
 			if !allowed {
 				return .Err(.ProtocolError("invalid pseudo-header field " + name))
 			}
@@ -84,7 +92,12 @@ fun SplitPseudoHeaders(rawHeaders: List[HpackHeader]) -> struct(Map[String, Stri
 
 def H2Request {
 	/// Builds an `H2Request` from decoded initial headers, body bytes, and trailers.
-	pub fun FromParts(streamId: U32, rawHeaders: List[HpackHeader], body: List[U8], trailers: List[HpackHeader]) -> H2Request {
+	pub fun FromParts(
+		streamId: U32,
+		rawHeaders: List[HpackHeader],
+		body: List[U8],
+		trailers: List[HpackHeader]
+	) -> H2Request {
 		let split = SplitPseudoHeaders(rawHeaders)
 		H2Request{
 			streamId: streamId
@@ -103,7 +116,9 @@ def H2Request {
 	pub fun GetHeader(self, name: String) -> ?String {
 		var i: I64 = 0
 		for i < self.headers.Len() {
-			if self.headers[i].name == name { return .Some(self.headers[i].value) }
+			if self.headers[i].name == name {
+				return .Some(self.headers[i].value)
+			}
 			i += 1
 		}
 		.None
@@ -120,12 +135,16 @@ pub struct H2Response {
 }
 
 fun ParseAsciiInt(s: String) -> ?I64 {
-	if s.Len() == 0 { return .None }
+	if s.Len() == 0 {
+		return .None
+	}
 	var acc: I64 = 0
 	var i: I64 = 0
 	for i < s.Len() {
 		let b = s.ByteAt(i)
-		if b < b'0' || b > b'9' { return .None }
+		if b < b'0' || b > b'9' {
+			return .None
+		}
 		acc = acc * 10 + (b - b'0') as I64
 		i += 1
 	}
@@ -146,7 +165,12 @@ def H2Response {
 
 	/// Builds an `H2Response` from decoded initial headers, body bytes, and trailers.
 
-	pub fun FromParts(streamId: U32, rawHeaders: List[HpackHeader], body: List[U8], trailers: List[HpackHeader]) -> H2Response {
+	pub fun FromParts(
+		streamId: U32,
+		rawHeaders: List[HpackHeader],
+		body: List[U8],
+		trailers: List[HpackHeader]
+	) -> H2Response {
 		let split = SplitPseudoHeaders(rawHeaders)
 		let status = match ParseAsciiInt(split.0.GetOr(":status", "")) {
 			.Some(code) => code
@@ -166,7 +190,9 @@ def H2Response {
 	pub fun GetHeader(self, name: String) -> ?String {
 		var i: I64 = 0
 		for i < self.headers.Len() {
-			if self.headers[i].name == name { return .Some(self.headers[i].value) }
+			if self.headers[i].name == name {
+				return .Some(self.headers[i].value)
+			}
 			i += 1
 		}
 		.None
@@ -177,7 +203,9 @@ def H2Response {
 	pub fun GetTrailer(self, name: String) -> ?String {
 		var i: I64 = 0
 		for i < self.trailers.Len() {
-			if self.trailers[i].name == name { return .Some(self.trailers[i].value) }
+			if self.trailers[i].name == name {
+				return .Some(self.trailers[i].value)
+			}
 			i += 1
 		}
 		self.GetHeader(name)

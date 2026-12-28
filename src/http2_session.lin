@@ -42,6 +42,7 @@ def H2Conn {
 			peerMaxStreamId: 0u32
 			initialHeadersSeen: [:]
 			closed: false
+			rawSession: .None
 		}
 		// 1. Send 24-byte HTTP/2 client connection preface.
 		match conn.stream.WriteString(H2_CLIENT_PREFACE) {
@@ -49,7 +50,14 @@ def H2Conn {
 			.Err(e) => return .Err(.IoError(e.ToString()))
 		}
 		// 2. Send client initial SETTINGS frame (disable server push).
-		let initSettings: List[H2Setting] = [H2Setting.New(H2_SETTING_ENABLE_PUSH, 0u32), H2Setting.New(H2_SETTING_INITIAL_WINDOW_SIZE, local.initialWindowSize as U32), H2Setting.New(H2_SETTING_MAX_FRAME_SIZE, local.maxFrameSize as U32)]
+		let initSettings: List[H2Setting] = [
+			H2Setting.New(H2_SETTING_ENABLE_PUSH, 0u32),
+			H2Setting.New(
+				H2_SETTING_INITIAL_WINDOW_SIZE,
+				local.initialWindowSize as U32
+			),
+			H2Setting.New(H2_SETTING_MAX_FRAME_SIZE, local.maxFrameSize as U32)
+		]
 		_ = try conn.SendFrame(H2Frame.Settings(initSettings))
 		.Ok(conn)
 	}
@@ -81,6 +89,7 @@ def H2Conn {
 			peerMaxStreamId: 0u32
 			initialHeadersSeen: [:]
 			closed: false
+			rawSession: .None
 		}
 		// 1. Read and validate exact 24-byte client preface.
 		_ = try conn.EnsureReadBytes(24)
@@ -93,7 +102,17 @@ def H2Conn {
 			return .Err(.InvalidPreface)
 		}
 		// 2. Send server initial SETTINGS frame.
-		let initSettings: List[H2Setting] = [H2Setting.New(H2_SETTING_MAX_CONCURRENT_STREAMS, local.maxConcurrentStreams as U32), H2Setting.New(H2_SETTING_INITIAL_WINDOW_SIZE, local.initialWindowSize as U32), H2Setting.New(H2_SETTING_MAX_FRAME_SIZE, local.maxFrameSize as U32)]
+		let initSettings: List[H2Setting] = [
+			H2Setting.New(
+				H2_SETTING_MAX_CONCURRENT_STREAMS,
+				local.maxConcurrentStreams as U32
+			),
+			H2Setting.New(
+				H2_SETTING_INITIAL_WINDOW_SIZE,
+				local.initialWindowSize as U32
+			),
+			H2Setting.New(H2_SETTING_MAX_FRAME_SIZE, local.maxFrameSize as U32)
+		]
 		_ = try conn.SendFrame(H2Frame.Settings(initSettings))
 		.Ok(conn)
 	}
@@ -101,36 +120,88 @@ def H2Conn {
 	/// Returns `true` if this connection has been closed.
 
 	pub fun IsClosed(self) -> Bool {
+		if let .Some(sess) = self.rawSession {
+			return sess.IsClosed()
+		}
 		self.closed
 	}
 
-	/// Sets the underlying read timeout in milliseconds (`0` disables timeout; TLS timeouts
-	/// are configured at handshake time and this is a no-op for TLS transports).
+	/// Sets the underlying read timeout in milliseconds (`0` disables timeout; community TLS timeouts
+	/// are configured at handshake time and this is a no-op for community `Tls` transports).
 
 	pub fun SetReadTimeoutMs(var self, ms: I64) {
+		if let .Some(sess) = self.rawSession {
+			var s = sess
+			s.SetReadTimeoutMs(ms)
+			return
+		}
 		self.stream.SetReadTimeoutMs(ms)
 	}
 
-	/// Sets the underlying write timeout in milliseconds (`0` disables timeout; TLS timeouts
-	/// are configured at handshake time and this is a no-op for TLS transports).
+	/// Sets the underlying write timeout in milliseconds (`0` disables timeout; community TLS timeouts
+	/// are configured at handshake time and this is a no-op for community `Tls` transports).
 
 	pub fun SetWriteTimeoutMs(var self, ms: I64) {
+		if let .Some(sess) = self.rawSession {
+			var s = sess
+			s.SetWriteTimeoutMs(ms)
+			return
+		}
 		self.stream.SetWriteTimeoutMs(ms)
 	}
 
-	/// Closes the underlying TCP connection (idempotent).
+	/// Closes the underlying connection (idempotent).
 
 	pub fun Close(var self) {
+		if let .Some(sess) = self.rawSession {
+			var s = sess
+			s.Close()
+			self.closed = true
+			return
+		}
 		if !self.closed {
 			self.closed = true
 			self.stream.Close()
 		}
 	}
 
+	/// Promotes this `H2Conn` into a shared `H2RawSession` for general-purpose bidirectional
+	/// HTTP/2 streaming (`H2RawStream`), preserving any buffered handshake/preface bytes.
+	pub fun IntoRawSession(var self) -> H2RawSession {
+		if let .Some(sess) = self.rawSession {
+			return sess
+		}
+		let moved = *self
+		let sess = H2RawSession.New(moved)
+		self.rawSession = .Some(sess)
+		sess
+	}
+
+	/// Opens a new bidirectional raw HTTP/2 stream (without 5-byte `application/grpc` framing)
+	/// by sending `:method`, `:scheme`, `:path`, `:authority`, and `headers` with `END_STREAM = false`.
+	pub fun OpenRawStream(
+		var self,
+		method: String,
+		path: String,
+		authority: String,
+		headers: List[HpackHeader]
+	) -> H2RawStream ! H2Error {
+		var sess = self.IntoRawSession()
+		sess.OpenRawStream(method, path, authority, headers)
+	}
+
+	/// Accepts the next incoming bidirectional raw HTTP/2 stream initiated by the peer.
+	pub fun AcceptRawStream(var self) -> H2RawStream ! H2Error {
+		var sess = self.IntoRawSession()
+		sess.AcceptRawStream()
+	}
+
 	/// Encodes and writes a single raw `H2Frame` to the TCP stream.
 
 	pub fun SendFrame(var self, frame: H2Frame) -> Unit ! H2Error {
-		if self.closed { return .Err(.IoError("connection is closed")) }
+		if self.closed {
+			return .Err(.IoError("connection is closed"))
+		}
 		let wire = try EncodeH2Frame(frame)
 		match self.stream.WriteBytes(wire) {
 			.Ok(_) => .Ok(.())
@@ -140,7 +211,9 @@ def H2Conn {
 
 	fun CompactReadBuf(var self) {
 		let pos = self.readPos
-		if pos <= 0 { return }
+		if pos <= 0 {
+			return
+		}
 		let total = self.readBuf.Len()
 		if pos >= total {
 			self.readBuf.Clear()
@@ -157,7 +230,9 @@ def H2Conn {
 		for self.readBuf.Len() - self.readPos < minBytes {
 			match self.stream.ReadInto(self.readBuf, 16384) {
 				.Ok(got) => {
-					if got == 0 { return .Err(.UnexpectedEof) }
+					if got == 0 {
+						return .Err(.UnexpectedEof)
+					}
 				}
 				.Err(e) => {
 					return .Err(.IoError(e.ToString()))
@@ -173,7 +248,8 @@ def H2Conn {
 		_ = try self.EnsureReadBytes(H2_FRAME_HEADER_LEN)
 		let payloadLen = ReadU24BE(self.readBuf, self.readPos)
 		if payloadLen > self.localSettings.maxFrameSize {
-			return .Err(.FrameSizeError("peer frame payload " + payloadLen.ToString() + " exceeds local max " + self.localSettings.maxFrameSize.ToString()))
+			return .Err(.FrameSizeError("peer frame payload " + payloadLen.ToString() + " exceeds local max " +
+				self.localSettings.maxFrameSize.ToString()))
 		}
 		let totalLen = H2_FRAME_HEADER_LEN + payloadLen
 		_ = try self.EnsureReadBytes(totalLen)
@@ -212,7 +288,11 @@ def H2Conn {
 		self.flow.EnsureStream(streamId)
 
 		let block = self.encoder.Encode(headers)
-		let maxFrag = if self.peerSettings.maxFrameSize > 0 { self.peerSettings.maxFrameSize } else { H2_DEFAULT_MAX_FRAME_SIZE }
+		let maxFrag = if self.peerSettings.maxFrameSize > 0 {
+			self.peerSettings.maxFrameSize
+		} else {
+			H2_DEFAULT_MAX_FRAME_SIZE
+		}
 		if block.Len() <= maxFrag {
 			_ = try self.SendFrame(H2Frame.Headers(streamId, block, endStream, true))
 		} else {
@@ -220,7 +300,11 @@ def H2Conn {
 			_ = try self.SendFrame(H2Frame.Headers(streamId, first, endStream, false))
 			var offset = maxFrag
 			for offset < block.Len() {
-				let end = if offset + maxFrag < block.Len() { offset + maxFrag } else { block.Len() }
+				let end = if offset + maxFrag < block.Len() {
+					offset + maxFrag
+				} else {
+					block.Len()
+				}
 				let isLast = end >= block.Len()
 				let frag = SliceListU8(block, offset, end)
 				_ = try self.SendFrame(H2Frame.Continuation(streamId, frag, isLast))
@@ -250,7 +334,11 @@ def H2Conn {
 			return .Ok(.())
 		}
 
-		let maxFrag = if self.peerSettings.maxFrameSize > 0 { self.peerSettings.maxFrameSize } else { H2_DEFAULT_MAX_FRAME_SIZE }
+		let maxFrag = if self.peerSettings.maxFrameSize > 0 {
+			self.peerSettings.maxFrameSize
+		} else {
+			H2_DEFAULT_MAX_FRAME_SIZE
+		}
 		var offset: I64 = 0
 		for offset < total {
 			// Wait for WINDOW_UPDATE if send window is exhausted, buffering any stream events safely.
@@ -492,7 +580,7 @@ def PartialH2Response {
 /// `.Err(.ProtocolError(...))` instead of wrapping to an invalid or reused stream ID.
 pub fun AllocateClientStreamId(var nextStreamId: U32) -> U32 ! H2Error {
 	let sid = nextStreamId
-	if sid == 0u32 || sid > H2_MAX_STREAM_ID || sid & 1u32 == 0u32 {
+	if sid == 0u32 || sid > H2_MAX_STREAM_ID || (sid & 1u32) == 0u32 {
 		return .Err(.ProtocolError("client stream ID space exhausted"))
 	}
 	if sid == H2_MAX_STREAM_ID {

@@ -1,0 +1,970 @@
+@file:When(BuildTarget.IS_TEST && BuildTarget.HAS_NET)
+
+import std.crypto
+import std.io
+import std.net
+import std.testing
+import std.time
+import std.tls as stdtls
+import tls
+
+fun RawDerWrap(tag: U8, body: Slice[U8]) -> List[U8] {
+	let n = body.Len()
+	let out = List[U8].WithCapacity(n + 5)
+	out.Push(tag)
+	if n < 128 {
+		out.Push(n as U8)
+	} else if n < 256 {
+		out.Push(0x81u8)
+		out.Push(n as U8)
+	} else {
+		out.Push(0x82u8)
+		out.Push(((n >> 8) & 0xFF) as U8)
+		out.Push((n & 0xFF) as U8)
+	}
+	out.AppendSlice(body)
+	out
+}
+
+/// Builds a valid self-signed DER X.509 v3 Ed25519 certificate for `localhost` (valid 2020..2035).
+fun BuildStdTlsTestCertDer(seed: Array[U8, 32]) -> List[U8] {
+	let pubKey = crypto.Ed25519PublicKey(seed)
+	let ver = RawDerWrap(0xA0u8, RawDerWrap(0x02u8, b"\x02").AsSlice())
+	let serial = RawDerWrap(0x02u8, b"\x01")
+	let edAlg = RawDerWrap(0x30u8, RawDerWrap(0x06u8, b"\x2b\x65\x70").AsSlice())
+
+	let cnAtv = List[U8].WithCapacity(24)
+	cnAtv.AppendSlice(RawDerWrap(0x06u8, b"\x55\x04\x03").AsSlice())
+	cnAtv.AppendSlice(RawDerWrap(0x0Cu8, b"localhost").AsSlice())
+	let name = RawDerWrap(0x30u8, RawDerWrap(0x31u8, RawDerWrap(0x30u8, cnAtv.AsSlice()).AsSlice()).AsSlice())
+
+	let valBody = List[U8].WithCapacity(32)
+	valBody.AppendSlice(RawDerWrap(0x17u8, b"200101000000Z").AsSlice())
+	valBody.AppendSlice(RawDerWrap(0x17u8, b"350101000000Z").AsSlice())
+	let validity = RawDerWrap(0x30u8, valBody.AsSlice())
+
+	let pkBits = List[U8].WithCapacity(33)
+	pkBits.Push(0u8)
+	pkBits.AppendSlice(pubKey.AsSlice())
+	let spkiBody = List[U8].WithCapacity(48)
+	spkiBody.AppendSlice(edAlg.AsSlice())
+	spkiBody.AppendSlice(RawDerWrap(0x03u8, pkBits.AsSlice()).AsSlice())
+	let spki = RawDerWrap(0x30u8, spkiBody.AsSlice())
+
+	let bcExtBody = List[U8].WithCapacity(24)
+	bcExtBody.AppendSlice(RawDerWrap(0x06u8, b"\x55\x1d\x13").AsSlice())
+	bcExtBody.AppendSlice(RawDerWrap(0x04u8, RawDerWrap(0x30u8, RawDerWrap(0x01u8, b"\xff").AsSlice()).AsSlice()).AsSlice())
+	let bcExt = RawDerWrap(0x30u8, bcExtBody.AsSlice())
+
+	let sanExtBody = List[U8].WithCapacity(32)
+	sanExtBody.AppendSlice(RawDerWrap(0x06u8, b"\x55\x1d\x11").AsSlice())
+	sanExtBody.AppendSlice(RawDerWrap(0x04u8, RawDerWrap(0x30u8, RawDerWrap(0x82u8, b"localhost").AsSlice()).AsSlice()).AsSlice())
+	let sanExt = RawDerWrap(0x30u8, sanExtBody.AsSlice())
+
+	let extsList = List[U8].WithCapacity(64)
+	extsList.AppendSlice(bcExt.AsSlice())
+	extsList.AppendSlice(sanExt.AsSlice())
+	let exts = RawDerWrap(0xA3u8, RawDerWrap(0x30u8, extsList.AsSlice()).AsSlice())
+
+	let tbsBody = List[U8].WithCapacity(256)
+	tbsBody.AppendSlice(ver.AsSlice())
+	tbsBody.AppendSlice(serial.AsSlice())
+	tbsBody.AppendSlice(edAlg.AsSlice())
+	tbsBody.AppendSlice(name.AsSlice())
+	tbsBody.AppendSlice(validity.AsSlice())
+	tbsBody.AppendSlice(name.AsSlice())
+	tbsBody.AppendSlice(spki.AsSlice())
+	tbsBody.AppendSlice(exts.AsSlice())
+	let tbs = RawDerWrap(0x30u8, tbsBody.AsSlice())
+
+	let sig = crypto.Ed25519Sign(seed, tbs.AsSlice())
+	let sigBits = List[U8].WithCapacity(65)
+	sigBits.Push(0u8)
+	sigBits.AppendSlice(sig.AsSlice())
+
+	let certBody = List[U8].WithCapacity(tbs.Len() + 96)
+	certBody.AppendSlice(tbs.AsSlice())
+	certBody.AppendSlice(edAlg.AsSlice())
+	certBody.AppendSlice(RawDerWrap(0x03u8, sigBits.AsSlice()).AsSlice())
+	RawDerWrap(0x30u8, certBody.AsSlice())
+}
+
+fun MakeStdTlsConfigs(alpn: List[String]) -> struct(stdtls.TlsServerConfig, stdtls.TlsConfig) ! String {
+	var seed: Array[U8, 32] = Array.Zero()
+	var i: I64 = 0
+	for i < 32 {
+		seed[i] = (i * 7 + 11) as U8
+		i += 1
+	}
+	let certDer = BuildStdTlsTestCertDer(seed)
+	let parsedCert = match crypto.X509Cert.ParseDer(certDer.AsSlice()) {
+		.Ok(c) => c
+		.Err(e) => return .Err("failed to parse test X.509 cert: " + e.message)
+	}
+	let srvCfg = stdtls.TlsServerConfig{
+		certChainDer: [certDer]
+		privateKey: .Some(crypto.PrivateKey.Ed25519(seed))
+		alpn: alpn
+	}
+	let cliCfg = stdtls.TlsConfig{
+		serverName: "localhost"
+		alpn: alpn
+		customRoots: [parsedCert]
+		insecureSkipVerify: false
+	}
+	.Ok(.(srvCfg, cliCfg))
+}
+
+struct CustomHookCounters {
+	lastReadTimeoutMs: I64
+	lastWriteTimeoutMs: I64
+	closeCalls: I64
+}
+
+fun WrapTcpAsCustomTransport(tcp: net.TcpStream, alpn: String, hooks: Mutex[CustomHookCounters]) -> Transport {
+	let mu = Mutex[net.TcpStream].New(tcp)
+	let custom = H2CustomTransport{
+		readInto: (buf: List[U8], max: I64) => {
+			mu.With((s) => { (*s).Read(buf, max) })
+		}
+		writeAll: (data: Slice[U8]) => {
+			let copy = List[U8].WithCapacity(data.Len())
+			if data.Len() > 0 {
+				copy.AppendSlice(data)
+			}
+			mu.With((s) => {
+				var off: I64 = 0
+				let total = copy.Len()
+				for off < total {
+					match (*s).Write(copy[off..total]) {
+						.Ok(n) => {
+							if n <= 0 {
+								return .Err(io.IoError.New(.WriteZero, "custom tcp closed"))
+							}
+							off += n
+						}
+						.Err(e) => {
+							if e.kind == .Interrupted {
+								continue
+							}
+							return .Err(e)
+						}
+					}
+				}
+				.Ok(.())
+			})
+		}
+		setReadTimeoutMs: (ms: I64) => {
+			hooks.With((h) => {
+				(*h).lastReadTimeoutMs = ms
+			})
+			mu.With((s) => { (*s).SetReadTimeout(time.Duration.FromMillis(ms)) })
+		}
+		setWriteTimeoutMs: (ms: I64) => {
+			hooks.With((h) => {
+				(*h).lastWriteTimeoutMs = ms
+			})
+			mu.With((s) => { (*s).SetWriteTimeout(time.Duration.FromMillis(ms)) })
+		}
+		negotiatedAlpn: () => alpn
+		close: () => {
+			hooks.With((h) => {
+				(*h).closeCalls += 1
+			})
+			mu.With((s) => { (*s).Close() })
+		}
+	}
+	Transport.Custom(custom)
+}
+
+fun WrapCommunityTlsAsCustomTransport(stream: tls.TlsStream, hooks: Mutex[CustomHookCounters]) -> Transport {
+	let alpn = stream.NegotiatedAlpn()
+	let mu = Mutex[tls.TlsStream].New(stream)
+	let custom = H2CustomTransport{
+		readInto: (buf: List[U8], max: I64) => {
+			mu.With((s) => {
+				match (*s).Read(max) {
+					.Ok(chunk) => {
+						if chunk.Len() == 0 {
+							return .Ok(0)
+						}
+						buf.AppendSlice(chunk.AsSlice())
+						.Ok(chunk.Len())
+					}
+					.Err(msg) => .Err(io.IoError.New(.Other, msg))
+				}
+			})
+		}
+		writeAll: (data: Slice[U8]) => {
+			let tmp = List[U8].WithCapacity(data.Len())
+			if data.Len() > 0 {
+				tmp.AppendSlice(data)
+			}
+			mu.With((s) => {
+				match (*s).WriteAll(tmp) {
+					.Ok(_) => .Ok(.())
+					.Err(msg) => .Err(io.IoError.New(.Other, msg))
+				}
+			})
+		}
+		setReadTimeoutMs: (ms: I64) => {
+			hooks.With((h) => {
+				(*h).lastReadTimeoutMs = ms
+			})
+		}
+		setWriteTimeoutMs: (ms: I64) => {
+			hooks.With((h) => {
+				(*h).lastWriteTimeoutMs = ms
+			})
+		}
+		negotiatedAlpn: () => alpn
+		close: () => {
+			hooks.With((h) => {
+				(*h).closeCalls += 1
+			})
+			mu.With((s) => { (*s).Close() })
+		}
+	}
+	Transport.Custom(custom)
+}
+
+fun MakeDeterministicPayload(len: I64, seed: I64) -> List[U8] {
+	let out = List[U8].WithCapacity(len)
+	var i: I64 = 0
+	for i < len {
+		out.Push(((i * 31 + seed) % 251) as U8)
+		i += 1
+	}
+	out
+}
+
+fun VerifyDeterministicPayload(data: List[U8], expectedLen: I64, seed: I64) -> Bool {
+	if data.Len() != expectedLen {
+		return false
+	}
+	var i: I64 = 0
+	for i < expectedLen {
+		if data[i] != ((i * 31 + seed) % 251) as U8 {
+			return false
+		}
+		i += 1
+	}
+	true
+}
+
+fun FindHeaderValue(headers: List[HpackHeader], name: String) -> ?String {
+	var i: I64 = 0
+	for i < headers.Len() {
+		if headers[i].name == name {
+			return .Some(headers[i].value)
+		}
+		i += 1
+	}
+	.None
+}
+
+// ============================================================================
+// Transport.StdTls & Transport.Custom Unit / Loopback Tests
+// ============================================================================
+
+@Test
+fun TestTransportStdTlsAndCustomPrimitives(t: ^testing.Test) {
+	// 1. Test Transport.StdTls with verified TLS 1.3 + ALPN "h2".
+	let cfgs = match MakeStdTlsConfigs(["h2"]) {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	let srvCfg = cfgs.0
+	let cliCfg = cfgs.1
+	var listener = match net.TcpListener.Listen(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0u16)) {
+		.Ok(l) => l
+		.Err(e) => {
+			t.Fail("listen failed: " + e.ToString())
+			return
+		}
+	}
+	let port = listener.Port() as I64
+	let srvTask = spawn {
+		let tcp = match listener.Accept() {
+			.Ok(s) => s
+			.Err(_) => return false
+		}
+		var tr = match AcceptStdTlsTransport(tcp, srvCfg, "h2") {
+			.Ok(x) => x
+			.Err(_) => return false
+		}
+		defer {
+			tr.Close()
+		}
+		if !tr.IsTls() || tr.NegotiatedAlpn() != "h2" {
+			return false
+		}
+		tr.SetReadTimeoutMs(5000)
+		tr.SetWriteTimeoutMs(5000)
+		let buf: List[U8] = []
+		let n = match tr.ReadInto(buf, 1024) {
+			.Ok(k) => k
+			.Err(_) => return false
+		}
+		if n <= 0 {
+			return false
+		}
+		match tr.WriteBytes(buf) {
+			.Ok(_) => true
+			.Err(_) => false
+		}
+	}
+	var cliTr = match ConnectStdTlsTransport("127.0.0.1", port, cliCfg, "h2") {
+		.Ok(x) => x
+		.Err(e) => {
+			t.Fail("ConnectStdTlsTransport failed: " + e.ToString())
+			return
+		}
+	}
+	t.Assert(cliTr.IsTls())
+	t.Equal(cliTr.NegotiatedAlpn(), "h2")
+	cliTr.SetReadTimeoutMs(5000)
+	cliTr.SetWriteTimeoutMs(5000)
+	match cliTr.WriteString("std-tls-ping") {
+		.Ok(_) => {}
+		.Err(e) => t.Fail("StdTls WriteString failed: " + e.ToString())
+	}
+	let resp: List[U8] = []
+	for resp.Len() < 12 {
+		match cliTr.ReadInto(resp, 64) {
+			.Ok(n) => {
+				if n == 0 {
+					break
+				}
+			}
+			.Err(e) => {
+				t.Fail("StdTls ReadInto failed: " + e.ToString())
+				break
+			}
+		}
+	}
+	t.Equal(String.FromBytes(resp.AsSlice()), "std-tls-ping")
+	cliTr.Close()
+	listener.Close()
+	t.Assert(srvTask.Join())
+
+	// 2. Test Transport.Custom hooks (readInto, writeAll, setReadTimeoutMs, setWriteTimeoutMs, negotiatedAlpn, close).
+	var l2 = match net.TcpListener.Listen(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0u16)) {
+		.Ok(l) => l
+		.Err(e) => {
+			t.Fail("listen2 failed: " + e.ToString())
+			return
+		}
+	}
+	let port2 = l2.Port()
+	let srvTask2 = spawn {
+		let tcp = match l2.Accept() {
+			.Ok(s) => s
+			.Err(_) => return false
+		}
+		let hooks = Mutex[CustomHookCounters].New(CustomHookCounters{ lastReadTimeoutMs: 0; lastWriteTimeoutMs: 0; closeCalls: 0 })
+		var tr = WrapTcpAsCustomTransport(tcp, "h2", hooks)
+		defer {
+			tr.Close()
+		}
+		let buf: List[U8] = []
+		let n = match tr.ReadInto(buf, 1024) {
+			.Ok(k) => k
+			.Err(_) => return false
+		}
+		if n <= 0 {
+			return false
+		}
+		match tr.WriteAll(buf.AsSlice()) {
+			.Ok(_) => true
+			.Err(_) => false
+		}
+	}
+	let cliTcp = match net.TcpStream.Connect(net.SocketAddr.New(net.IpAddr.LocalhostV4(), port2)) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail("connect2 failed: " + e.ToString())
+			return
+		}
+	}
+	let cliHooks = Mutex[CustomHookCounters].New(CustomHookCounters{ lastReadTimeoutMs: 0; lastWriteTimeoutMs: 0; closeCalls: 0 })
+	var customTr = WrapTcpAsCustomTransport(cliTcp, "h2-custom", cliHooks)
+	t.Assert(!customTr.IsTls())
+	t.Equal(customTr.NegotiatedAlpn(), "h2-custom")
+	customTr.SetReadTimeoutMs(4321)
+	customTr.SetWriteTimeoutMs(1234)
+	match customTr.WriteString("custom-ok") {
+		.Ok(_) => {}
+		.Err(e) => t.Fail("Custom WriteString failed: " + e.ToString())
+	}
+	let out2: List[U8] = []
+	for out2.Len() < 9 {
+		match customTr.ReadInto(out2, 64) {
+			.Ok(n) => {
+				if n == 0 {
+					break
+				}
+			}
+			.Err(e) => {
+				t.Fail("Custom ReadInto failed: " + e.ToString())
+				break
+			}
+		}
+	}
+	t.Equal(String.FromBytes(out2.AsSlice()), "custom-ok")
+	customTr.Close()
+	l2.Close()
+	t.Assert(srvTask2.Join())
+	let hc = cliHooks.With((h) => *h)
+	t.Equal(hc.lastReadTimeoutMs, 4321)
+	t.Equal(hc.lastWriteTimeoutMs, 1234)
+	t.Equal(hc.closeCalls, 1)
+}
+
+// ============================================================================
+// Shared Multi-MiB H2RawStream Bidirectional Helper
+// ============================================================================
+
+fun RunH2RawStreamMultiMiB(t: ^testing.Test, clientTr: Transport, serverTr: Transport, label: String, totalBytes: I64) {
+	let upSeed: I64 = 17
+	let downSeed: I64 = 73
+	let upPayload = MakeDeterministicPayload(totalBytes, upSeed)
+	let downPayload = MakeDeterministicPayload(totalBytes, downSeed)
+
+	let serverTask = spawn {
+		var sConn = match H2Conn.ServerHandshakeTransport(serverTr) {
+			.Ok(c) => c
+			.Err(e) => return "server handshake failed: " + e.Message()
+		}
+		defer {
+			sConn.Close()
+		}
+		var stream = match sConn.AcceptRawStream() {
+			.Ok(s) => s
+			.Err(e) => return "AcceptRawStream failed: " + e.Message()
+		}
+		if stream.method != "POST" || stream.path != "/raw/tunnel" || stream.authority != "relay.example" {
+			return "unexpected pseudo-headers on server"
+		}
+		match FindHeaderValue(stream.headers, "x-transport-mode") {
+			.Some(v) => {
+				if v != label {
+					return "unexpected x-transport-mode: " + v
+				}
+			}
+			.None => return "missing x-transport-mode header"
+		}
+		// Send response HEADERS without ending stream (bidirectional raw stream).
+		match stream.SendResponseHeaders(200, [HpackHeader.New("x-raw-server", label)], false) {
+			.Ok(_) => {}
+			.Err(e) => return "SendResponseHeaders failed: " + e.Message()
+		}
+
+		// Read full multi-MiB upload from client (triggers connection & stream WINDOW_UPDATE).
+		let received = List[U8].WithCapacity(totalBytes)
+		for {
+			match stream.ReadData(16384) {
+				.Ok(chunk) => {
+					if chunk.Len() == 0 {
+						break
+					}
+					received.AppendAll(chunk)
+				}
+				.Err(e) => return "server ReadData failed: " + e.Message()
+			}
+		}
+		if !VerifyDeterministicPayload(received, totalBytes, upSeed) {
+			return "server received corrupted upload payload (len=" + received.Len().ToString() + ")"
+		}
+		match FindHeaderValue(stream.Trailers(), "x-client-trailer") {
+			.Some(v) => {
+				if v != "up-done" {
+					return "unexpected client trailer: " + v
+				}
+			}
+			.None => return "missing x-client-trailer"
+		}
+		let srvStatsMid = stream.FlowStats()
+		if srvStatsMid.connWindowUpdatesSent < 30 || srvStatsMid.streamWindowUpdatesSent < 30 {
+			return "expected >=30 server WINDOW_UPDATEs for multi-MiB upload, got conn=" +
+				srvStatsMid.connWindowUpdatesSent.ToString() + " stream=" +
+				srvStatsMid.streamWindowUpdatesSent.ToString()
+		}
+
+		// Stream multi-MiB download back to client in 48 KiB slices, then send trailers.
+		var off: I64 = 0
+		for off < totalBytes {
+			let end = if off + 49152 < totalBytes {
+				off + 49152
+			} else {
+				totalBytes
+			}
+			match stream.WriteData(downPayload.AsSlice()[off..end], false) {
+				.Ok(_) => {}
+				.Err(e) => return "server WriteData failed: " + e.Message()
+			}
+			off = end
+		}
+		match stream.SendTrailers([HpackHeader.New("x-server-trailer", "down-done")]) {
+			.Ok(_) => {}
+			.Err(e) => return "server SendTrailers failed: " + e.Message()
+		}
+		let srvStatsEnd = stream.FlowStats()
+		if srvStatsEnd.connWindowUpdatesRecv < 30 || srvStatsEnd.streamWindowUpdatesRecv < 30 {
+			return "expected >=30 client WINDOW_UPDATEs received by server, got conn=" +
+				srvStatsEnd.connWindowUpdatesRecv.ToString() + " stream=" +
+				srvStatsEnd.streamWindowUpdatesRecv.ToString()
+		}
+		stream.Close()
+		""
+	}
+
+	var cConn = match H2Conn.ClientHandshakeTransport(clientTr) {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail(label + ": client handshake failed: " + e.Message())
+			return
+		}
+	}
+	defer {
+		cConn.Close()
+	}
+	var cStream = match cConn.OpenRawStream("POST", "/raw/tunnel", "relay.example", [HpackHeader.New("x-transport-mode", label)]) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail(label + ": OpenRawStream failed: " + e.Message())
+			return
+		}
+	}
+	// Stream multi-MiB upload in 64 KiB slices + trailers.
+	var off: I64 = 0
+	for off < totalBytes {
+		let end = if off + 65536 < totalBytes {
+			off + 65536
+		} else {
+			totalBytes
+		}
+		match cStream.WriteData(upPayload.AsSlice()[off..end], false) {
+			.Ok(_) => {}
+			.Err(e) => {
+				t.Fail(label + ": client WriteData failed: " + e.Message())
+				return
+			}
+		}
+		off = end
+	}
+	match cStream.SendTrailers([HpackHeader.New("x-client-trailer", "up-done")]) {
+		.Ok(_) => {}
+		.Err(e) => {
+			t.Fail(label + ": client SendTrailers failed: " + e.Message())
+			return
+		}
+	}
+
+	// Read multi-MiB download from server.
+	let downRecv = List[U8].WithCapacity(totalBytes)
+	for {
+		match cStream.ReadData(16384) {
+			.Ok(chunk) => {
+				if chunk.Len() == 0 {
+					break
+				}
+				downRecv.AppendAll(chunk)
+			}
+			.Err(e) => {
+				t.Fail(label + ": client ReadData failed: " + e.Message())
+				return
+			}
+		}
+	}
+	t.Assert(VerifyDeterministicPayload(downRecv, totalBytes, downSeed), label + ": download payload mismatch")
+	t.Equal(cStream.ResponseStatus(), 200)
+	match FindHeaderValue(cStream.ResponseHeaders(), "x-raw-server") {
+		.Some(v) => t.Equal(v, label)
+		.None => t.Fail(label + ": missing x-raw-server response header")
+	}
+	match FindHeaderValue(cStream.Trailers(), "x-server-trailer") {
+		.Some(v) => t.Equal(v, "down-done")
+		.None => t.Fail(label + ": missing x-server-trailer")
+	}
+	t.Assert(cStream.IsLocalEnded())
+	t.Assert(cStream.IsRemoteEnded())
+
+	let cliStats = cStream.FlowStats()
+	t.Assert(cliStats.connWindowUpdatesRecv >= 30, label + ": expected client connWindowUpdatesRecv >= 30")
+	t.Assert(cliStats.streamWindowUpdatesRecv >= 30, label + ": expected client streamWindowUpdatesRecv >= 30")
+	t.Assert(cliStats.connWindowUpdatesSent >= 30, label + ": expected client connWindowUpdatesSent >= 30")
+	t.Assert(cliStats.streamWindowUpdatesSent >= 30, label + ": expected client streamWindowUpdatesSent >= 30")
+
+	cStream.Close()
+	let srvErr = serverTask.Join()
+	t.Equal(srvErr, "")
+}
+
+// ============================================================================
+// H2RawStream Multi-MiB Loopback Tests Across Plain, StdTls, and Custom
+// ============================================================================
+
+@Test
+fun TestH2RawStreamPlainMultiMiBAndWindowUpdate(t: ^testing.Test) {
+	var listener = match net.TcpListener.Listen(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0u16)) {
+		.Ok(l) => l
+		.Err(e) => {
+			t.Fail("listen failed: " + e.ToString())
+			return
+		}
+	}
+	defer {
+		listener.Close()
+	}
+	let port = listener.Port()
+	let acceptTask = spawn { listener.Accept() }
+	let cliTcp = match net.TcpStream.Connect(net.SocketAddr.New(net.IpAddr.LocalhostV4(), port)) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail("connect failed: " + e.ToString())
+			return
+		}
+	}
+	let srvTcp = match acceptTask.Join() {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail("accept failed: " + e.ToString())
+			return
+		}
+	}
+	// 2 MiB bidirectional each way (4 MiB total) exercising >= 60 WINDOW_UPDATE round-trips.
+	RunH2RawStreamMultiMiB(t, Transport.Plain(cliTcp), Transport.Plain(srvTcp), "plain", 2 * 1024 * 1024)
+}
+
+@Test
+fun TestH2RawStreamStdTlsMultiMiBAndWindowUpdate(t: ^testing.Test) {
+	let cfgs = match MakeStdTlsConfigs(["h2"]) {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	let srvCfg = cfgs.0
+	let cliCfg = cfgs.1
+	var listener = match net.TcpListener.Listen(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0u16)) {
+		.Ok(l) => l
+		.Err(e) => {
+			t.Fail("listen failed: " + e.ToString())
+			return
+		}
+	}
+	defer {
+		listener.Close()
+	}
+	let port = listener.Port() as I64
+	let srvAccept = spawn {
+		let tcp = match listener.Accept() {
+			.Ok(s) => s
+			.Err(e) => return .Err(e)
+		}
+		AcceptStdTlsTransport(tcp, srvCfg, "h2")
+	}
+	let cliTr = match ConnectStdTlsTransport("127.0.0.1", port, cliCfg, "h2") {
+		.Ok(tr) => tr
+		.Err(e) => {
+			t.Fail("StdTls client connect failed: " + e.ToString())
+			return
+		}
+	}
+	let srvTr = match srvAccept.Join() {
+		.Ok(tr) => tr
+		.Err(e) => {
+			t.Fail("StdTls server accept failed: " + e.ToString())
+			return
+		}
+	}
+	RunH2RawStreamMultiMiB(t, cliTr, srvTr, "stdtls", 2 * 1024 * 1024)
+}
+
+@Test
+fun TestH2RawStreamCustomMultiMiBAndWindowUpdate(t: ^testing.Test) {
+	var srvCfg = match tls.TlsServerConfig.SelfSignedEd25519("localhost", ["localhost"], ["127.0.0.1"]) {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail("self-signed config failed: " + e)
+			return
+		}
+	}
+	srvCfg.alpnProtocols = ["h2"]
+	let certPem = tls.EncodePemBlock("CERTIFICATE", srvCfg.certChainDer[0])
+
+	var listener = match net.TcpListener.Listen(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0u16)) {
+		.Ok(l) => l
+		.Err(e) => {
+			t.Fail("listen failed: " + e.ToString())
+			return
+		}
+	}
+	defer {
+		listener.Close()
+	}
+	let port = listener.Port()
+	let srvHooks = Mutex[CustomHookCounters].New(CustomHookCounters{ lastReadTimeoutMs: 0; lastWriteTimeoutMs: 0; closeCalls: 0 })
+	let cliHooks = Mutex[CustomHookCounters].New(CustomHookCounters{ lastReadTimeoutMs: 0; lastWriteTimeoutMs: 0; closeCalls: 0 })
+
+	let srvAccept = spawn {
+		let tcp = match listener.Accept() {
+			.Ok(s) => s
+			.Err(e) => {
+				let errRes: Transport ! String = .Err(e.ToString())
+				return errRes
+			}
+		}
+		let out: Transport ! String = match tls.TlsServer.Accept(tcp, srvCfg) {
+			.Ok(s) => .Ok(WrapCommunityTlsAsCustomTransport(s, srvHooks))
+			.Err(e) => .Err(e)
+		}
+		out
+	}
+	let cliTcp = match net.TcpStream.Connect(net.SocketAddr.New(net.IpAddr.LocalhostV4(), port)) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail("connect failed: " + e.ToString())
+			return
+		}
+	}
+	var cliCfg = tls.TlsClientConfig.Default()
+	cliCfg.serverName = "localhost"
+	cliCfg.alpnProtocols = ["h2"]
+	match cliCfg.AddRootCaPem(certPem) {
+		.Ok(_) => {}
+		.Err(e) => {
+			t.Fail("AddRootCaPem failed: " + e)
+			return
+		}
+	}
+	let cliTls = match tls.TlsClient.Handshake(cliTcp, "localhost", cliCfg) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail("community TLS handshake failed: " + e)
+			return
+		}
+	}
+	let cliTr = WrapCommunityTlsAsCustomTransport(cliTls, cliHooks)
+	let srvTr = match srvAccept.Join() {
+		.Ok(tr) => tr
+		.Err(e) => {
+			t.Fail("community TLS accept failed: " + e)
+			return
+		}
+	}
+	t.Equal(cliTr.NegotiatedAlpn(), "h2")
+	t.Equal(srvTr.NegotiatedAlpn(), "h2")
+	RunH2RawStreamMultiMiB(t, cliTr, srvTr, "custom-tls", 2 * 1024 * 1024)
+	t.Assert(cliHooks.With((h) => (*h).closeCalls) >= 1)
+	t.Assert(srvHooks.With((h) => (*h).closeCalls) >= 1)
+}
+
+// ============================================================================
+// Backpressure, Multiplexing, io.Reader/io.Writer & Trailer Validation
+// ============================================================================
+
+@Test
+fun TestH2RawStreamBackpressureMultiplexAndValidation(t: ^testing.Test) {
+	var listener = match net.TcpListener.Listen(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0u16)) {
+		.Ok(l) => l
+		.Err(e) => {
+			t.Fail("listen failed: " + e.ToString())
+			return
+		}
+	}
+	defer {
+		listener.Close()
+	}
+	let port = listener.Port()
+	let acceptTask = spawn { listener.Accept() }
+	let cliTcp = match net.TcpStream.Connect(net.SocketAddr.New(net.IpAddr.LocalhostV4(), port)) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail("connect failed: " + e.ToString())
+			return
+		}
+	}
+	let srvTcp = match acceptTask.Join() {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail("accept failed: " + e.ToString())
+			return
+		}
+	}
+
+	let windowFull = Channel[Bool].New(1)
+	let serverTask = spawn {
+		var sConn = match H2Conn.ServerHandshake(srvTcp) {
+			.Ok(c) => c
+			.Err(e) => return "srv handshake: " + e.Message()
+		}
+		defer {
+			sConn.Close()
+		}
+		var s1 = match sConn.AcceptRawStream() {
+			.Ok(s) => s
+			.Err(e) => return "accept s1: " + e.Message()
+		}
+		var s2 = match sConn.AcceptRawStream() {
+			.Ok(s) => s
+			.Err(e) => return "accept s2: " + e.Message()
+		}
+		// Wait until client has completely exhausted its 65,535-byte window on s1.
+		_ = windowFull.RecvTimeoutMs(5000)
+		// Drain s1 (65,535 + 32,768 = 98,303 bytes); ReadData triggers WINDOW_UPDATE to unblock client.
+		let s1Data = List[U8].WithCapacity(98303)
+		for {
+			match s1.ReadData(16384) {
+				.Ok(chunk) => {
+					if chunk.Len() == 0 {
+						break
+					}
+					s1Data.AppendAll(chunk)
+				}
+				.Err(e) => return "s1 ReadData: " + e.Message()
+			}
+		}
+		if s1Data.Len() != 98303 {
+			return "s1 expected 98303 bytes, got " + s1Data.Len().ToString()
+		}
+		match s1.WriteData(b"s1-ack", true) {
+			.Ok(_) => {}
+			.Err(e) => return "s1 WriteData: " + e.Message()
+		}
+
+		// Exercise io.Reader / io.Writer on s2.
+		let ioBuf: List[U8] = []
+		for ioBuf.Len() < 11 {
+			match s2.Read(ioBuf, 64) {
+				.Ok(n) => {
+					if n == 0 {
+						break
+					}
+				}
+				.Err(e) => return "s2 io.Read: " + e.ToString()
+			}
+		}
+		if String.FromBytes(ioBuf.AsSlice()) != "io-stream-2" {
+			return "s2 unexpected io payload: " + String.FromBytes(ioBuf.AsSlice())
+		}
+		match s2.Write(b"s2-io-reply") {
+			.Ok(n) => {
+				if n != 11 {
+					return "s2 io.Write short count"
+				}
+			}
+			.Err(e) => return "s2 io.Write: " + e.ToString()
+		}
+		match s2.SendTrailers([HpackHeader.New("x-done", "yes")]) {
+			.Ok(_) => {}
+			.Err(e) => return "s2 SendTrailers: " + e.Message()
+		}
+		""
+	}
+
+	var cConn = match H2Conn.ClientHandshake(cliTcp) {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail("cli handshake: " + e.Message())
+			return
+		}
+	}
+	defer {
+		cConn.Close()
+	}
+	var s1 = match cConn.OpenRawStream("POST", "/bp/1", "localhost", []) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail("open s1: " + e.Message())
+			return
+		}
+	}
+	var s2 = match cConn.OpenRawStream("POST", "/bp/2", "localhost", []) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail("open s2: " + e.Message())
+			return
+		}
+	}
+	// Pseudo-headers in SendTrailers must be rejected per RFC 9113 §8.1.
+	match s1.SendTrailers([HpackHeader.New(":status", "200")]) {
+		.Ok(_) => t.Fail("pseudo-header in trailers must fail")
+		.Err(_) => {}
+	}
+
+	// Fill exact 65,535-byte default window without reading any WINDOW_UPDATE yet.
+	let firstWindow = MakeDeterministicPayload(H2_DEFAULT_WINDOW_SIZE, 5)
+	match s1.WriteData(firstWindow.AsSlice(), false) {
+		.Ok(_) => {}
+		.Err(e) => {
+			t.Fail("s1 firstWindow WriteData: " + e.Message())
+			return
+		}
+	}
+	let stAtZero = s1.FlowStats()
+	t.Equal(stAtZero.connSendWindow, 0)
+	t.Equal(stAtZero.streamSendWindow, 0)
+	t.Equal(stAtZero.connWindowUpdatesRecv, 0)
+	t.Equal(stAtZero.streamWindowUpdatesRecv, 0)
+
+	// Signal server to start reading; this next 32,768-byte write MUST block on window until WINDOW_UPDATE arrives.
+	_ = windowFull.TrySend(true)
+	let overflow = MakeDeterministicPayload(32768, 9)
+	match s1.WriteData(overflow.AsSlice(), true) {
+		.Ok(_) => {}
+		.Err(e) => {
+			t.Fail("s1 overflow WriteData: " + e.Message())
+			return
+		}
+	}
+	let stAfter = s1.FlowStats()
+	t.Assert(stAfter.connWindowUpdatesRecv >= 1, "expected conn WINDOW_UPDATE after backpressure")
+	t.Assert(stAfter.streamWindowUpdatesRecv >= 1, "expected stream WINDOW_UPDATE after backpressure")
+
+	let s1Reply = match s1.ReadData(64) {
+		.Ok(b) => b
+		.Err(e) => {
+			t.Fail("s1 ReadData: " + e.Message())
+			return
+		}
+	}
+	t.Equal(String.FromBytes(s1Reply.AsSlice()), "s1-ack")
+
+	// Exercise io.Writer / io.Reader on s2.
+	match s2.Write(b"io-stream-2") {
+		.Ok(n) => t.Equal(n, 11)
+		.Err(e) => t.Fail("s2 client io.Write: " + e.ToString())
+	}
+	match s2.WriteData(b"", true) {
+		.Ok(_) => {}
+		.Err(e) => t.Fail("s2 client endStream: " + e.Message())
+	}
+	let s2Buf: List[U8] = []
+	for {
+		match s2.Read(s2Buf, 64) {
+			.Ok(n) => {
+				if n == 0 {
+					break
+				}
+			}
+			.Err(e) => {
+				t.Fail("s2 client io.Read: " + e.ToString())
+				break
+			}
+		}
+	}
+	t.Equal(String.FromBytes(s2Buf.AsSlice()), "s2-io-reply")
+	match FindHeaderValue(s2.Trailers(), "x-done") {
+		.Some(v) => t.Equal(v, "yes")
+		.None => t.Fail("missing s2 trailer")
+	}
+
+	let srvErr = serverTask.Join()
+	t.Equal(srvErr, "")
+}

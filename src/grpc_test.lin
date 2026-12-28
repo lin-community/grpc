@@ -24,7 +24,10 @@ fun BytesToHex(data: List[U8]) -> String {
 }
 
 fun AssertBytesEq(t: ^testing.Test, got: List[U8], expected: List[U8], label: String) {
-	t.Assert(BytesToHex(got) == BytesToHex(expected), label + ": got " + BytesToHex(got) + ", want " + BytesToHex(expected))
+	t.Assert(
+		BytesToHex(got) == BytesToHex(expected),
+		label + ": got " + BytesToHex(got) + ", want " + BytesToHex(expected)
+	)
 }
 
 fun AssertHeader(t: ^testing.Test, h: HpackHeader, name: String, value: String) {
@@ -395,7 +398,10 @@ fun TestHpackHuffmanAll256SymbolsAndStrictErrors(t: ^testing.Test) {
 @Test
 fun TestHttp2FrameCodecPaddingPriorityAndErrors(t: ^testing.Test) {
 	// Round-trip SETTINGS, PING, GOAWAY, WINDOW_UPDATE, RST_STREAM, PRIORITY.
-	let sf = H2Frame.Settings([H2Setting.New(H2_SETTING_ENABLE_PUSH, 0u32), H2Setting.New(H2_SETTING_MAX_FRAME_SIZE, 32768u32)])
+	let sf = H2Frame.Settings([
+		H2Setting.New(H2_SETTING_ENABLE_PUSH, 0u32),
+		H2Setting.New(H2_SETTING_MAX_FRAME_SIZE, 32768u32)
+	])
 	let wireS = match EncodeH2Frame(sf) {
 		.Ok(w) => w
 		.Err(e) => {
@@ -439,7 +445,12 @@ fun TestHttp2FrameCodecPaddingPriorityAndErrors(t: ^testing.Test) {
 	}
 
 	// Self-dependency in PRIORITY HEADERS must fail.
-	let selfDep = H2Frame.New(.Headers, H2_FLAG_PRIORITY | H2_FLAG_END_HEADERS, 1u32, [0u8, 0u8, 0u8, 1u8, 16u8, 0x82u8])
+	let selfDep = H2Frame.New(
+		.Headers,
+		H2_FLAG_PRIORITY | H2_FLAG_END_HEADERS,
+		1u32,
+		[0u8, 0u8, 0u8, 1u8, 16u8, 0x82u8]
+	)
 	if let .Ok(_) = ExtractHeaderBlockFragment(selfDep) {
 		t.Fail("expected self-dependency HEADERS to fail")
 	}
@@ -465,7 +476,11 @@ fun TestHttp2FrameCodecPaddingPriorityAndErrors(t: ^testing.Test) {
 @Test
 fun TestHttp2ContinuationAssemblyAndFlowControl(t: ^testing.Test) {
 	var enc = HpackEncoder.New()
-	let fullBlock = enc.Encode([HpackHeader.New(":method", "POST"), HpackHeader.New(":path", "/pkg.Echo/Say"), HpackHeader.New("content-type", "application/grpc")])
+	let fullBlock = enc.Encode([
+		HpackHeader.New(":method", "POST"),
+		HpackHeader.New(":path", "/pkg.Echo/Say"),
+		HpackHeader.New("content-type", "application/grpc")
+	])
 	let p1 = SliceListU8(fullBlock, 0, 3)
 	let p2 = SliceListU8(fullBlock, 3, 7)
 	let p3 = SliceListU8(fullBlock, 7, fullBlock.Len())
@@ -522,12 +537,21 @@ fun TestHttp2ContinuationAssemblyAndFlowControl(t: ^testing.Test) {
 
 @Test
 fun TestHttp2PseudoHeaderValidation(t: ^testing.Test) {
-	let validReq: List[HpackHeader] = [HpackHeader.New(":method", "POST"), HpackHeader.New(":scheme", "http"), HpackHeader.New(":path", "/pkg.Svc/M"), HpackHeader.New(":authority", "localhost"), HpackHeader.New("content-type", "application/grpc")]
+	let validReq: List[HpackHeader] = [
+		HpackHeader.New(":method", "POST"),
+		HpackHeader.New(":scheme", "http"),
+		HpackHeader.New(":path", "/pkg.Svc/M"),
+		HpackHeader.New(":authority", "localhost"),
+		HpackHeader.New("content-type", "application/grpc")
+	]
 	match ValidateH2Headers(validReq, false, false) {
 		.Ok(_) => {}
 		.Err(e) => t.Fail("valid request headers rejected: " + e.Message())
 	}
-	let validResp: List[HpackHeader] = [HpackHeader.New(":status", "200"), HpackHeader.New("content-type", "application/grpc")]
+	let validResp: List[HpackHeader] = [
+		HpackHeader.New(":status", "200"),
+		HpackHeader.New("content-type", "application/grpc")
+	]
 	match ValidateH2Headers(validResp, true, false) {
 		.Ok(_) => {}
 		.Err(e) => t.Fail("valid response headers rejected: " + e.Message())
@@ -539,30 +563,48 @@ fun TestHttp2PseudoHeaderValidation(t: ^testing.Test) {
 	}
 
 	// Duplicate :method / :path must be rejected.
-	let dupMethod: List[HpackHeader] = [HpackHeader.New(":method", "POST"), HpackHeader.New(":method", "GET"), HpackHeader.New(":path", "/dup")]
+	let dupMethod: List[HpackHeader] = [
+		HpackHeader.New(":method", "POST"),
+		HpackHeader.New(":method", "GET"),
+		HpackHeader.New(":path", "/dup")
+	]
 	match ValidateH2Headers(dupMethod, false, false) {
 		.Err(.ProtocolError(msg)) => t.Assert(msg.Contains("duplicate pseudo-header"))
 		_ => t.Fail("expected duplicate :method to be rejected")
 	}
-	let dupPath: List[HpackHeader] = [HpackHeader.New(":method", "POST"), HpackHeader.New(":path", "/a"), HpackHeader.New(":path", "/b")]
+	let dupPath: List[HpackHeader] = [
+		HpackHeader.New(":method", "POST"),
+		HpackHeader.New(":path", "/a"),
+		HpackHeader.New(":path", "/b")
+	]
 	match ValidateH2Headers(dupPath, false, false) {
 		.Err(.ProtocolError(msg)) => t.Assert(msg.Contains("duplicate pseudo-header"))
 		_ => t.Fail("expected duplicate :path to be rejected")
 	}
 	// Duplicate :status in a response must be rejected.
-	let dupStatus: List[HpackHeader] = [HpackHeader.New(":status", "200"), HpackHeader.New(":status", "500")]
+	let dupStatus: List[HpackHeader] = [
+		HpackHeader.New(":status", "200"),
+		HpackHeader.New(":status", "500")
+	]
 	match ValidateH2Headers(dupStatus, true, false) {
 		.Err(.ProtocolError(msg)) => t.Assert(msg.Contains("duplicate pseudo-header"))
 		_ => t.Fail("expected duplicate :status to be rejected")
 	}
 	// Pseudo-header after a regular header must be rejected.
-	let pseudoAfterRegular: List[HpackHeader] = [HpackHeader.New(":method", "POST"), HpackHeader.New("content-type", "application/grpc"), HpackHeader.New(":path", "/late")]
+	let pseudoAfterRegular: List[HpackHeader] = [
+		HpackHeader.New(":method", "POST"),
+		HpackHeader.New("content-type", "application/grpc"),
+		HpackHeader.New(":path", "/late")
+	]
 	match ValidateH2Headers(pseudoAfterRegular, false, false) {
 		.Err(.ProtocolError(msg)) => t.Assert(msg.Contains("after regular header"))
 		_ => t.Fail("expected pseudo-after-regular to be rejected")
 	}
 	// Pseudo-headers in trailers and invalid pseudo names must be rejected.
-	let pseudoInTrailers: List[HpackHeader] = [HpackHeader.New(":status", "200"), HpackHeader.New("grpc-status", "0")]
+	let pseudoInTrailers: List[HpackHeader] = [
+		HpackHeader.New(":status", "200"),
+		HpackHeader.New("grpc-status", "0")
+	]
 	match ValidateH2Headers(pseudoInTrailers, true, true) {
 		.Err(.ProtocolError(msg)) => t.Assert(msg.Contains("trailers"))
 		_ => t.Fail("expected pseudo-header in trailers to be rejected")
@@ -578,7 +620,11 @@ fun TestHttp2PseudoHeaderValidation(t: ^testing.Test) {
 		_ => t.Fail("expected response pseudo-header in request to be rejected")
 	}
 	// Uppercase header field names violate RFC 9113 §8.2 and must be rejected (regular, pseudo, trailers).
-	let upperRegular: List[HpackHeader] = [HpackHeader.New(":method", "POST"), HpackHeader.New("Content-Type", "application/grpc"), HpackHeader.New("X-Trace-Id", "abc")]
+	let upperRegular: List[HpackHeader] = [
+		HpackHeader.New(":method", "POST"),
+		HpackHeader.New("Content-Type", "application/grpc"),
+		HpackHeader.New("X-Trace-Id", "abc")
+	]
 	match ValidateH2Headers(upperRegular, false, false) {
 		.Err(.ProtocolError(msg)) => {
 			t.Assert(msg.Contains("uppercase"))
@@ -629,7 +675,8 @@ fun TestHttp2StreamIdAllocationExhaustion(t: ^testing.Test) {
 		var bad = badStarts[i]
 		match AllocateClientStreamId(var bad) {
 			.Err(.ProtocolError(_)) => {}
-			.Ok(sid) => t.Fail("expected error for invalid next stream ID " + (badStarts[i] as I64).ToString() + ", got " + (sid as I64).ToString())
+			.Ok(sid) => t.Fail("expected error for invalid next stream ID " + (badStarts[i] as I64).ToString() +
+				", got " + (sid as I64).ToString())
 			_ => t.Fail("expected ProtocolError for invalid next stream ID")
 		}
 		i += 1
@@ -665,7 +712,12 @@ fun TestHttp2LoopbackRejectsDuplicatePseudoHeaders(t: ^testing.Test) {
 	}
 	client.SetReadTimeoutMs(2000)
 	client.SetWriteTimeoutMs(2000)
-	let dupHeaders: List[HpackHeader] = [HpackHeader.New(":method", "POST"), HpackHeader.New(":scheme", "http"), HpackHeader.New(":path", "/dup"), HpackHeader.New(":method", "GET")]
+	let dupHeaders: List[HpackHeader] = [
+		HpackHeader.New(":method", "POST"),
+		HpackHeader.New(":scheme", "http"),
+		HpackHeader.New(":path", "/dup"),
+		HpackHeader.New(":method", "GET")
+	]
 	match client.conn.SendHeaders(1u32, dupHeaders, true) {
 		.Ok(_) => {}
 		.Err(e) => t.Fail("sending malformed headers failed: " + e.Message())
@@ -706,7 +758,13 @@ fun TestHttp2LoopbackRejectsUppercaseHeaderNames(t: ^testing.Test) {
 	client.SetWriteTimeoutMs(2000)
 
 	// Encode path: outgoing uppercase header name must be rejected before any bytes are written.
-	let upperHeaders: List[HpackHeader] = [HpackHeader.New(":method", "POST"), HpackHeader.New(":scheme", "http"), HpackHeader.New(":path", "/upper"), HpackHeader.New(":authority", "localhost"), HpackHeader.New("X-Bad-Header", "v")]
+	let upperHeaders: List[HpackHeader] = [
+		HpackHeader.New(":method", "POST"),
+		HpackHeader.New(":scheme", "http"),
+		HpackHeader.New(":path", "/upper"),
+		HpackHeader.New(":authority", "localhost"),
+		HpackHeader.New("X-Bad-Header", "v")
+	]
 	match client.conn.SendHeaders(1u32, upperHeaders, true) {
 		.Err(.ProtocolError(msg)) => t.Assert(msg.Contains("uppercase"))
 		.Ok(_) => t.Fail("expected outgoing uppercase header name to be rejected")
@@ -715,7 +773,13 @@ fun TestHttp2LoopbackRejectsUppercaseHeaderNames(t: ^testing.Test) {
 
 	// Decode path: a peer that bypasses sender validation sends a raw HPACK block with an uppercase name.
 	var enc = HpackEncoder.New()
-	let rawBlock = enc.Encode([HpackHeader.New(":method", "POST"), HpackHeader.New(":scheme", "http"), HpackHeader.New(":path", "/RawUpper"), HpackHeader.New(":authority", "localhost"), HpackHeader.New("Content-Type", "application/grpc")])
+	let rawBlock = enc.Encode([
+		HpackHeader.New(":method", "POST"),
+		HpackHeader.New(":scheme", "http"),
+		HpackHeader.New(":path", "/RawUpper"),
+		HpackHeader.New(":authority", "localhost"),
+		HpackHeader.New("Content-Type", "application/grpc")
+	])
 	match client.conn.SendFrame(H2Frame.Headers(1u32, rawBlock, true, true)) {
 		.Ok(_) => {}
 		.Err(e) => t.Fail("sending raw uppercase header block failed: " + e.Message())
@@ -916,8 +980,13 @@ fun TestHttp2LoopbackLargeFlowControlAndMultiplexing(t: ^testing.Test) {
 
 	let serverTask = spawn {
 		_ = srv.ServeOne((req: H2Request) => {
-			let hdrs: List[HpackHeader] = [HpackHeader.New("content-type", "application/octet-stream"), HpackHeader.New("x-echo-path", req.path)]
-			let trailers: List[HpackHeader] = [HpackHeader.New("x-body-len", req.body.Len().ToString())]
+			let hdrs: List[HpackHeader] = [
+				HpackHeader.New("content-type", "application/octet-stream"),
+				HpackHeader.New("x-echo-path", req.path)
+			]
+			let trailers: List[HpackHeader] = [
+				HpackHeader.New("x-body-len", req.body.Len().ToString())
+			]
 			H2Response.New(200, hdrs, req.body, trailers)
 		})
 	}
@@ -1037,7 +1106,10 @@ fun TestGrpcLoopbackUnaryStreamingErrorsAndMultiplexing(t: ^testing.Test) {
 	})
 
 	// 4. NotFound RPC (Trailers-Only response).
-	srv.RegisterUnary("/demo.Greeter/Lookup", (_: GrpcRequest) => { GrpcResponse.Error(.NotFound, "user 你好 not found") })
+	srv.RegisterUnary(
+		"/demo.Greeter/Lookup",
+		(_: GrpcRequest) => { GrpcResponse.Error(.NotFound, "user 你好 not found") }
+	)
 
 	let serverTask = spawn {
 		_ = srv.ServeOne()
@@ -1120,7 +1192,11 @@ fun TestGrpcLoopbackUnaryStreamingErrorsAndMultiplexing(t: ^testing.Test) {
 	}
 
 	// Test Client-Streaming RPC.
-	match client.ClientStream("/demo.Greeter/SumChunks", [StringToBytes("a"), StringToBytes("b"), StringToBytes("c")], Metadata.New()) {
+	match client.ClientStream(
+		"/demo.Greeter/SumChunks",
+		[StringToBytes("a"), StringToBytes("b"), StringToBytes("c")],
+		Metadata.New()
+	) {
 		.Ok(resp) => {
 			t.Assert(resp.status == .Ok)
 			t.Equal(BytesToString(resp.payload), "a,b,c")
@@ -1129,7 +1205,12 @@ fun TestGrpcLoopbackUnaryStreamingErrorsAndMultiplexing(t: ^testing.Test) {
 	}
 
 	// Test Concurrent Multiplexed Streams (UnaryBatch) on the SAME TCP connection.
-	let batch: List[GrpcRequest] = [GrpcRequest.Unary("/demo.Greeter/SayHello", StringToBytes("s1"), Metadata.New()), GrpcRequest.Unary("/demo.Greeter/Lookup", StringToBytes("s2"), Metadata.New()), GrpcRequest.Unary("/demo.Greeter/SayHello", StringToBytes("s3"), Metadata.New()), GrpcRequest.Unary("/demo.Greeter/SayHello", StringToBytes("s4"), Metadata.New())]
+	let batch: List[GrpcRequest] = [
+		GrpcRequest.Unary("/demo.Greeter/SayHello", StringToBytes("s1"), Metadata.New()),
+		GrpcRequest.Unary("/demo.Greeter/Lookup", StringToBytes("s2"), Metadata.New()),
+		GrpcRequest.Unary("/demo.Greeter/SayHello", StringToBytes("s3"), Metadata.New()),
+		GrpcRequest.Unary("/demo.Greeter/SayHello", StringToBytes("s4"), Metadata.New())
+	]
 	match client.UnaryBatch(batch) {
 		.Ok(resps) => {
 			t.Equal(resps.Len(), 4)
@@ -1159,7 +1240,13 @@ fun TestHpackIndexingModesAndOversizedEntryEviction(t: ^testing.Test) {
 	// RFC 7541 §4.4: entry larger than max table size (64) empties table without error.
 	enc.EncodeHeaderInto(buf, "x-k", "v", .Incremental, false)
 	t.Equal(enc.DynamicTableLen(), 1)
-	enc.EncodeHeaderInto(buf, "x-very-long-header-name-exceeding-limit", "x-very-long-header-value-exceeding-limit", .Incremental, false)
+	enc.EncodeHeaderInto(
+		buf,
+		"x-very-long-header-name-exceeding-limit",
+		"x-very-long-header-value-exceeding-limit",
+		.Incremental,
+		false
+	)
 	t.Equal(enc.DynamicTableLen(), 0)
 	t.Equal(enc.DynamicTableSize(), 0)
 
@@ -1170,7 +1257,12 @@ fun TestHpackIndexingModesAndOversizedEntryEviction(t: ^testing.Test) {
 			AssertHeader(t, hs[0], "x-secret", "top-secret")
 			AssertHeader(t, hs[1], "x-ephemeral", "no-index")
 			AssertHeader(t, hs[2], "x-k", "v")
-			AssertHeader(t, hs[3], "x-very-long-header-name-exceeding-limit", "x-very-long-header-value-exceeding-limit")
+			AssertHeader(
+				t,
+				hs[3],
+				"x-very-long-header-name-exceeding-limit",
+				"x-very-long-header-value-exceeding-limit"
+			)
 			t.Equal(dec.DynamicTableLen(), 0)
 		}
 		.Err(e) => t.Fail("decode failed: " + e.Message())
@@ -1267,7 +1359,15 @@ fun TestHuffmanTableDecodeBoundariesAndStringHelpers(t: ^testing.Test) {
 		len += 1
 	}
 	// RFC 7541 Appendix C.4.1 canonical "www.example.com" Huffman vector
-	AssertBytesEq(t, HuffmanEncodeString("www.example.com"), [0xf1u8, 0xe3u8, 0xc2u8, 0xe5u8, 0xf2u8, 0x3au8, 0x6bu8, 0xa0u8, 0xabu8, 0x90u8, 0xf4u8, 0xffu8], "www.example.com Huffman bytes")
+	AssertBytesEq(
+		t,
+		HuffmanEncodeString("www.example.com"),
+		[
+			0xf1u8, 0xe3u8, 0xc2u8, 0xe5u8, 0xf2u8, 0x3au8, 0x6bu8, 0xa0u8, 0xabu8, 0x90u8, 0xf4u8,
+			0xffu8
+		],
+		"www.example.com Huffman bytes"
+	)
 	match HuffmanDecodeToString([0xf1u8, 0xe3u8, 0xc2u8, 0xe5u8, 0xf2u8, 0x3au8, 0x6bu8, 0xa0u8, 0xabu8, 0x90u8, 0xf4u8, 0xffu8]) {
 		.Ok(s) => t.Equal(s, "www.example.com")
 		.Err(e) => t.Fail(e.Message())
@@ -1336,7 +1436,11 @@ fun TestHpackDynamicTableHeadOffsetCompaction(t: ^testing.Test) {
 	var round: I64 = 0
 	for round < 160 {
 		let val = round.ToString()
-		let hdrs: List[HpackHeader] = [HpackHeader.New("x-round", val), HpackHeader.New("x-key-" + (round % 7).ToString(), "value-" + val), HpackHeader.New("x-shared", "same-value")]
+		let hdrs: List[HpackHeader] = [
+			HpackHeader.New("x-round", val),
+			HpackHeader.New("x-key-" + (round % 7).ToString(), "value-" + val),
+			HpackHeader.New("x-shared", "same-value")
+		]
 		let block = enc.Encode(hdrs)
 		match dec.Decode(block) {
 			.Ok(got) => {
@@ -1645,7 +1749,16 @@ fun BenchGrpcHttp2FrameEncodeDecode64KB(b: ^testing.Bench) {
 
 @Bench
 fun BenchGrpcHpackEncodeDecodeHeaders(b: ^testing.Bench) {
-	let headers: List[HpackHeader] = [HpackHeader.New(":method", "POST"), HpackHeader.New(":scheme", "https"), HpackHeader.New(":path", "/demo.Greeter/SayHello"), HpackHeader.New(":authority", "localhost:443"), HpackHeader.New("content-type", "application/grpc+proto"), HpackHeader.New("te", "trailers"), HpackHeader.New("x-request-id", "req-0123456789abcdef"), HpackHeader.New("x-trace-id", "trace-0123456789abcdef0123456789abcdef")]
+	let headers: List[HpackHeader] = [
+		HpackHeader.New(":method", "POST"),
+		HpackHeader.New(":scheme", "https"),
+		HpackHeader.New(":path", "/demo.Greeter/SayHello"),
+		HpackHeader.New(":authority", "localhost:443"),
+		HpackHeader.New("content-type", "application/grpc+proto"),
+		HpackHeader.New("te", "trailers"),
+		HpackHeader.New("x-request-id", "req-0123456789abcdef"),
+		HpackHeader.New("x-trace-id", "trace-0123456789abcdef0123456789abcdef")
+	]
 	var probeEnc = HpackEncoder.New()
 	let block = probeEnc.Encode(headers)
 	b.SetBytes(block.Len())

@@ -103,7 +103,9 @@ fun TestTransportPlainLoopbackAndConnect(t: ^testing.Test) {
 			.Ok(got) => got
 			.Err(_) => return false
 		}
-		if n == 0 { return false }
+		if n == 0 {
+			return false
+		}
 		match tr.WriteBytes(buf) {
 			.Ok(_) => {}
 			.Err(_) => return false
@@ -113,7 +115,9 @@ fun TestTransportPlainLoopbackAndConnect(t: ^testing.Test) {
 			.Ok(got) => got
 			.Err(_) => return false
 		}
-		if n2 == 0 { return false }
+		if n2 == 0 {
+			return false
+		}
 		match tr.WriteAll(more.AsSlice()) {
 			.Ok(_) => {}
 			.Err(_) => return false
@@ -123,7 +127,9 @@ fun TestTransportPlainLoopbackAndConnect(t: ^testing.Test) {
 			.Ok(got) => got
 			.Err(_) => return false
 		}
-		if n3 == 0 { return false }
+		if n3 == 0 {
+			return false
+		}
 		match tr.WriteString(String.FromBytes(text.AsSlice())) {
 			.Ok(_) => {}
 			.Err(_) => return false
@@ -156,7 +162,9 @@ fun TestTransportPlainLoopbackAndConnect(t: ^testing.Test) {
 	for got < payload.Len() {
 		match tr.ReadInto(echo, 64) {
 			.Ok(n) => {
-				if n == 0 { break }
+				if n == 0 {
+					break
+				}
 				got += n
 			}
 			.Err(e) => {
@@ -177,7 +185,9 @@ fun TestTransportPlainLoopbackAndConnect(t: ^testing.Test) {
 	for got < payload2.Len() {
 		match tr.ReadInto(echo, 64) {
 			.Ok(n) => {
-				if n == 0 { break }
+				if n == 0 {
+					break
+				}
 				got += n
 			}
 			.Err(e) => {
@@ -198,7 +208,9 @@ fun TestTransportPlainLoopbackAndConnect(t: ^testing.Test) {
 	for got < text.Len() {
 		match tr.ReadInto(echo, 64) {
 			.Ok(n) => {
-				if n == 0 { break }
+				if n == 0 {
+					break
+				}
 				got += n
 			}
 			.Err(e) => {
@@ -423,7 +435,11 @@ fun TestGrpcTlsLoopbackUnaryStreamingAndMultiplexing(t: ^testing.Test) {
 		.Ok(resp) => t.Equal(BytesToString(resp.payload), "a,b,c")
 		.Err(e) => t.Fail("TLS client stream failed: " + e.Format())
 	}
-	let batch: List[GrpcRequest] = [GrpcRequest.Unary("/tls.Echo/Unary", StringToBytes("m1"), Metadata.New()), GrpcRequest.Unary("/tls.Echo/Unary", StringToBytes("m2"), Metadata.New()), GrpcRequest.Unary("/tls.Echo/Unary", StringToBytes("m3"), Metadata.New())]
+	let batch: List[GrpcRequest] = [
+		GrpcRequest.Unary("/tls.Echo/Unary", StringToBytes("m1"), Metadata.New()),
+		GrpcRequest.Unary("/tls.Echo/Unary", StringToBytes("m2"), Metadata.New()),
+		GrpcRequest.Unary("/tls.Echo/Unary", StringToBytes("m3"), Metadata.New())
+	]
 	match client.UnaryBatch(batch) {
 		.Ok(resps) => {
 			t.Equal(resps.Len(), 3)
@@ -482,7 +498,10 @@ fun TestHttp2TlsRejectsUntrustedCertificateAndHostnameMismatch(t: ^testing.Test)
 			t.Fail("untrusted self-signed certificate must be rejected")
 		}
 		.Err(e) => {
-			t.Assert(e.Message().Contains("tls") || e.Message().Contains("handshake"), "expected TLS rejection detail, got: " + e.Message())
+			t.Assert(
+				e.Message().Contains("tls") || e.Message().Contains("handshake"),
+				"expected TLS rejection detail, got: " + e.Message()
+			)
 		}
 	}
 	srv1.Close()
@@ -522,7 +541,10 @@ fun TestHttp2TlsRejectsUntrustedCertificateAndHostnameMismatch(t: ^testing.Test)
 			t.Fail("hostname mismatch must be rejected")
 		}
 		.Err(e) => {
-			t.Assert(e.Message().Contains("tls") || e.Message().Contains("handshake"), "expected TLS hostname rejection detail, got: " + e.Message())
+			t.Assert(
+				e.Message().Contains("tls") || e.Message().Contains("handshake"),
+				"expected TLS hostname rejection detail, got: " + e.Message()
+			)
 		}
 	}
 	srv2.Close()
@@ -687,7 +709,9 @@ fun BenchTransportPlainRoundTrip1KB(b: ^testing.Bench) {
 				.Ok(got) => got
 				.Err(_) => return false
 			}
-			if n == 0 { return true }
+			if n == 0 {
+				return true
+			}
 			match tr.WriteBytes(echo) {
 				.Ok(_) => {}
 				.Err(_) => return false
@@ -714,7 +738,9 @@ fun BenchTransportPlainRoundTrip1KB(b: ^testing.Bench) {
 				.Ok(v) => v
 				.Err(_) => 0
 			}
-			if n == 0 { break }
+			if n == 0 {
+				break
+			}
 			got += n
 		}
 		b.Keep(got)

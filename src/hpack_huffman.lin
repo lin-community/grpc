@@ -85,7 +85,9 @@ def DynamicTable {
 
 	fun Get(self, dynIndex: I64) -> ?HpackHeader {
 		let n = self.entries.Len() - self.head
-		if dynIndex < 1 || dynIndex > n { return .None }
+		if dynIndex < 1 || dynIndex > n {
+			return .None
+		}
 		.Some(self.entries[self.entries.Len() - dynIndex])
 	}
 
@@ -151,7 +153,9 @@ def DynamicTable {
 		for dynIdx <= n {
 			let h = self.entries[self.entries.Len() - dynIdx]
 			if h.name == name {
-				if h.value == value { return .(HPACK_STATIC_TABLE_LEN + dynIdx, true) }
+				if h.value == value {
+					return .(HPACK_STATIC_TABLE_LEN + dynIdx, true)
+				}
 				if nameIdx == 0 {
 					nameIdx = HPACK_STATIC_TABLE_LEN + dynIdx
 				}
@@ -238,7 +242,9 @@ def HpackEncoder {
 	}
 
 	fun FlushPendingSizeUpdates(var self, buf: List[U8]) {
-		if !self.pendingSizeUpdate { return }
+		if !self.pendingSizeUpdate {
+			return
+		}
 		if self.pendingMinSize < self.pendingFinalSize {
 			EncodePrefixInt(buf, 5, 0x20u8, self.pendingMinSize)
 		}
@@ -261,16 +267,31 @@ def HpackEncoder {
 
 	fun LookupTable(self, name: String, value: String) -> struct(I64, Bool) {
 		let st = StaticTableSearch(name, value)
-		if st.1 { return st }
+		if st.1 {
+			return st
+		}
 		let dt = self.table.Search(name, value)
-		if dt.1 { return dt }
-		if st.0 > 0 { return st }
+		if dt.1 {
+			return dt
+		}
+		if st.0 > 0 {
+			return st
+		}
 		dt
 	}
 
 	/// Emits a literal header field representation sharing the common prefix/name/value encoding path.
 
-	fun EmitLiteralHeader(self, buf: List[U8], name: String, value: String, idx: I64, prefixBits: I64, firstMask: U8, huffman: Bool) {
+	fun EmitLiteralHeader(
+		self,
+		buf: List[U8],
+		name: String,
+		value: String,
+		idx: I64,
+		prefixBits: I64,
+		firstMask: U8,
+		huffman: Bool
+	) {
 		EncodePrefixInt(buf, prefixBits, firstMask, idx)
 		if idx == 0 {
 			self.EncodeStringLiteral(buf, name, huffman)
@@ -280,7 +301,14 @@ def HpackEncoder {
 
 	/// Appends a single encoded header representation to `buf` using explicit indexing and Huffman settings.
 
-	pub fun EncodeHeaderInto(var self, buf: List[U8], name: String, value: String, indexing: HpackIndexing, huffman: Bool) {
+	pub fun EncodeHeaderInto(
+		var self,
+		buf: List[U8],
+		name: String,
+		value: String,
+		indexing: HpackIndexing,
+		huffman: Bool
+	) {
 		self.FlushPendingSizeUpdates(buf)
 		let matchRes = self.LookupTable(name, value)
 		let idx = matchRes.0
@@ -324,7 +352,11 @@ def HpackEncoder {
 		}
 		let buf: List[U8] = List[U8].WithCapacity(estimated)
 		self.FlushPendingSizeUpdates(buf)
-		let mode: HpackIndexing = if incremental { .Incremental } else { .WithoutIndexing }
+		let mode: HpackIndexing = if incremental {
+			.Incremental
+		} else {
+			.WithoutIndexing
+		}
 		var i: I64 = 0
 		for i < headers.Len() {
 			let h = headers[i]
@@ -392,7 +424,9 @@ def HpackDecoder {
 	}
 
 	fun GetIndexed(self, index: I64) -> HpackHeader ! HpackError {
-		if index <= 0 { return .Err(.InvalidIndex(index)) }
+		if index <= 0 {
+			return .Err(.InvalidIndex(index))
+		}
 		if index <= HPACK_STATIC_TABLE_LEN {
 			if let .Some(h) = StaticTableGet(index) {
 				return .Ok(h)
@@ -407,12 +441,16 @@ def HpackDecoder {
 	}
 
 	fun DecodeStringLiteral(self, data: List[U8], pos: I64) -> struct(String, I64) ! HpackError {
-		if pos >= data.Len() { return .Err(.UnexpectedEof) }
-		let isHuffman = data[pos] & 0x80u8 != 0u8
+		if pos >= data.Len() {
+			return .Err(.UnexpectedEof)
+		}
+		let isHuffman = (data[pos] & 0x80u8) != 0u8
 		let lenRes = try DecodePrefixInt(data, pos, 7)
 		let strLen = lenRes.0
 		let start = lenRes.1
-		if strLen < 0 || start + strLen > data.Len() { return .Err(.UnexpectedEof) }
+		if strLen < 0 || start + strLen > data.Len() {
+			return .Err(.UnexpectedEof)
+		}
 		let end = start + strLen
 		if isHuffman {
 			let decoded = try self.huffman.DecodeRange(data, start, end)
@@ -429,14 +467,14 @@ def HpackDecoder {
 		var allowTableSizeUpdate = true
 		for pos < block.Len() {
 			let first = block[pos]
-			if first & 0x80u8 != 0u8 {
+			if (first & 0x80u8) != 0u8 {
 				// §6.1 Indexed Header Field Representation (1xxxxxxx)
 				allowTableSizeUpdate = false
 				let idxRes = try DecodePrefixInt(block, pos, 7)
 				let h = try self.GetIndexed(idxRes.0)
 				out.Push(h)
 				pos = idxRes.1
-			} else if first & 0xC0u8 == 0x40u8 {
+			} else if (first & 0xC0u8) == 0x40u8 {
 				// §6.2.1 Literal Header Field with Incremental Indexing (01xxxxxx)
 				allowTableSizeUpdate = false
 				let idxRes = try DecodePrefixInt(block, pos, 6)
@@ -455,9 +493,11 @@ def HpackDecoder {
 				self.table.Insert(header)
 				out.Push(header)
 				pos = cur
-			} else if first & 0xE0u8 == 0x20u8 {
+			} else if (first & 0xE0u8) == 0x20u8 {
 				// §6.3 Dynamic Table Size Update (001xxxxx)
-				if !allowTableSizeUpdate { return .Err(.TableSizeUpdateNotAllowed) }
+				if !allowTableSizeUpdate {
+					return .Err(.TableSizeUpdateNotAllowed)
+				}
 				let sizeRes = try DecodePrefixInt(block, pos, 5)
 				let newSize = sizeRes.0
 				if newSize > self.protocolMaxTableSize {

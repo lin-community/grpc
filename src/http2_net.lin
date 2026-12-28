@@ -79,7 +79,9 @@ fun ResolveSocketAddr(host: String, port: I64) -> net.SocketAddr ! H2Error {
 		.Ok(list) => list
 		.Err(e) => return .Err(.IoError(e.ToString()))
 	}
-	if ips.Len() == 0 { return .Err(.IoError("failed to resolve host: " + host)) }
+	if ips.Len() == 0 {
+		return .Err(.IoError("failed to resolve host: " + host))
+	}
 	.Ok(net.SocketAddr.New(ips[0], port as U16))
 }
 
@@ -100,4 +102,5 @@ pub struct H2Conn {
 	pub peerMaxStreamId: U32
 	initialHeadersSeen: Map[U32, Bool]
 	closed: Bool
+	rawSession: ?H2RawSession
 }

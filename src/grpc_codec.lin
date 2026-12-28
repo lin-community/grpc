@@ -32,7 +32,9 @@ pub fun ParseGrpcTimeoutNs(s: String) -> I64 ! GrpcError {
 	} else {
 		return .Err(GrpcError.InvalidArgument("invalid grpc-timeout unit: " + s))
 	}
-	if val > 0x7FFFFFFFFFFFFFFF / mult { return .Ok(0x7FFFFFFFFFFFFFFF) }
+	if val > 0x7FFFFFFFFFFFFFFF / mult {
+		return .Ok(0x7FFFFFFFFFFFFFFF)
+	}
 	.Ok(val * mult)
 }
 
@@ -91,7 +93,11 @@ pub fun DecodeGrpcFrameAt(data: List[U8], offset: I64, maxMessageSize: I64) -> s
 		return .Err(GrpcError.Internal("invalid gRPC compressed flag: " + (flag as I64).ToString()))
 	}
 	let msgLen = ReadU32BE(data, offset + 1) as I64
-	let limit = if maxMessageSize > 0 { maxMessageSize } else { GRPC_DEFAULT_MAX_MESSAGE_SIZE }
+	let limit = if maxMessageSize > 0 {
+		maxMessageSize
+	} else {
+		GRPC_DEFAULT_MAX_MESSAGE_SIZE
+	}
 	if msgLen > limit {
 		return .Err(GrpcError.ResourceExhausted("gRPC message size " + msgLen.ToString() + " exceeds limit " + limit.ToString()))
 	}
@@ -245,7 +251,9 @@ def GrpcResponse {
 /// `application/grpc+proto`, `application/grpc;...`).
 pub fun IsGrpcContentType(ct: String) -> Bool {
 	let lower = AsciiLower(ct)
-	if lower == GRPC_CONTENT_TYPE { return true }
+	if lower == GRPC_CONTENT_TYPE {
+		return true
+	}
 	if lower.Len() > GRPC_CONTENT_TYPE.Len() && lower.Slice(0, GRPC_CONTENT_TYPE.Len()) == GRPC_CONTENT_TYPE {
 		let sep = lower.ByteAt(GRPC_CONTENT_TYPE.Len())
 		return sep == b'+' || sep == b';'
