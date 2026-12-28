@@ -179,7 +179,7 @@ def GrpcClient {
 		var self,
 		path: String,
 		reqBytes: List[U8],
-		metadata: Metadata
+		metadata: Metadata,
 	) -> GrpcResponse ! GrpcError {
 		self.UnaryCallFull(path, reqBytes, metadata)
 	}
@@ -197,7 +197,7 @@ def GrpcClient {
 		var self,
 		path: String,
 		messages: List[List[U8]],
-		metadata: Metadata
+		metadata: Metadata,
 	) -> GrpcResponse ! GrpcError {
 		let extraHdrs = BuildGrpcRequestExtraHeaders(metadata, self.defaultTimeoutNs)
 		let sid = match self.h2.OpenStream("POST", path, extraHdrs, false) {

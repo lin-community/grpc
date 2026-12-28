@@ -6,7 +6,6 @@
 @file:When(BuildTarget.HAS_NET)
 
 import std.net
-import std.time
 import tls
 
 pub enum H2StreamEvent {

@@ -2,8 +2,6 @@
 
 import std.net
 
-import std.time
-
 import tls
 
 def H2Client {
@@ -44,7 +42,7 @@ def H2Client {
 		let conn = match H2Conn.ClientHandshakeTransport(transport) {
 			.Ok(c) => c
 			.Err(e) => {
-				var t = transport
+				let t = transport
 				t.Close()
 				return .Err(e)
 			}
@@ -97,7 +95,7 @@ def H2Client {
 		method: String,
 		path: String,
 		extraHeaders: List[HpackHeader],
-		endStream: Bool
+		endStream: Bool,
 	) -> U32 ! H2Error {
 		let sid = try self.TryNextStreamId()
 		let allHeaders: List[HpackHeader] = List[HpackHeader].WithCapacity(4 + extraHeaders.Len())
@@ -118,7 +116,7 @@ def H2Client {
 		method: String,
 		path: String,
 		extraHeaders: List[HpackHeader],
-		body: List[U8]
+		body: List[U8],
 	) -> U32 ! H2Error {
 		let hasBody = body.Len() > 0
 		let sid = try self.OpenStream(method, path, extraHeaders, !hasBody)
@@ -201,7 +199,7 @@ def H2Client {
 		method: String,
 		path: String,
 		extraHeaders: List[HpackHeader],
-		body: List[U8]
+		body: List[U8],
 	) -> H2Response ! H2Error {
 		let sid = try self.StartRequest(method, path, extraHeaders, body)
 		let resMap = try self.CollectResponses([sid])
@@ -323,7 +321,7 @@ def H2Server {
 			match H2Conn.ServerHandshakeTransport(transport) {
 				.Ok(c) => return .Ok(c)
 				.Err(e) => {
-					var t = transport
+					let t = transport
 					t.Close()
 					return .Err(e)
 				}

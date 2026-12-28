@@ -89,7 +89,7 @@ fun BuildStdTlsTestCertDer(seed: Array[U8, 32]) -> List[U8] {
 	RawDerWrap(0x30u8, certBody.AsSlice())
 }
 
-fun MakeStdTlsConfigs(alpn: List[String]) -> struct(stdtls.TlsServerConfig, stdtls.TlsConfig) ! String {
+fun MakeStdTlsConfigs(alpn: List[String]) -> struct(stdtls.ServerConfig, stdtls.Config) ! String {
 	var seed: Array[U8, 32] = Array.Zero()
 	var i: I64 = 0
 	for i < 32 {
@@ -101,12 +101,12 @@ fun MakeStdTlsConfigs(alpn: List[String]) -> struct(stdtls.TlsServerConfig, stdt
 		.Ok(c) => c
 		.Err(e) => return .Err("failed to parse test X.509 cert: " + e.message)
 	}
-	let srvCfg = stdtls.TlsServerConfig{
+	let srvCfg = stdtls.ServerConfig{
 		certChainDer: [certDer]
 		privateKey: .Some(crypto.PrivateKey.Ed25519(seed))
 		alpn: alpn
 	}
-	let cliCfg = stdtls.TlsConfig{
+	let cliCfg = stdtls.Config{
 		serverName: "localhost"
 		alpn: alpn
 		customRoots: [parsedCert]
@@ -150,24 +150,24 @@ fun WrapTcpAsCustomTransport(tcp: net.TcpStream, alpn: String, hooks: Mutex[Cust
 			.Ok(.())
 		}
 		setReadTimeoutMs: (ms: I64) => {
-			hooks.With((h) => {
+			hooks.With { h =>
 				(*h).lastReadTimeoutMs = ms
-			})
+			}
 			var s = tcp
 			s.SetReadTimeout(time.Duration.FromMillis(ms))
 		}
 		setWriteTimeoutMs: (ms: I64) => {
-			hooks.With((h) => {
+			hooks.With { h =>
 				(*h).lastWriteTimeoutMs = ms
-			})
+			}
 			var s = tcp
 			s.SetWriteTimeout(time.Duration.FromMillis(ms))
 		}
 		negotiatedAlpn: () => alpn
 		close: () => {
-			hooks.With((h) => {
+			hooks.With { h =>
 				(*h).closeCalls += 1
-			})
+			}
 			var s = tcp
 			s.Close()
 		}
@@ -181,7 +181,7 @@ fun WrapCommunityTlsAsCustomTransport(stream: tls.TlsStream, hooks: Mutex[Custom
 	let writeMu = Mutex[tls.TlsStream].New(stream)
 	let custom = H2CustomTransport{
 		readInto: (buf: List[U8], max: I64) => {
-			readMu.With((s) => {
+			readMu.With { s =>
 				match (*s).Read(max) {
 					.Ok(chunk) => {
 						if chunk.Len() == 0 {
@@ -192,36 +192,36 @@ fun WrapCommunityTlsAsCustomTransport(stream: tls.TlsStream, hooks: Mutex[Custom
 					}
 					.Err(msg) => .Err(io.IoError.New(.Other, msg))
 				}
-			})
+			}
 		}
 		writeAll: (data: Slice[U8]) => {
 			let tmp = List[U8].WithCapacity(data.Len())
 			if data.Len() > 0 {
 				tmp.AppendSlice(data)
 			}
-			writeMu.With((s) => {
+			writeMu.With { s =>
 				match (*s).WriteAll(tmp) {
 					.Ok(_) => .Ok(.())
 					.Err(msg) => .Err(io.IoError.New(.Other, msg))
 				}
-			})
+			}
 		}
 		setReadTimeoutMs: (ms: I64) => {
-			hooks.With((h) => {
+			hooks.With { h =>
 				(*h).lastReadTimeoutMs = ms
-			})
+			}
 		}
 		setWriteTimeoutMs: (ms: I64) => {
-			hooks.With((h) => {
+			hooks.With { h =>
 				(*h).lastWriteTimeoutMs = ms
-			})
+			}
 		}
 		negotiatedAlpn: () => alpn
 		close: () => {
-			hooks.With((h) => {
+			hooks.With { h =>
 				(*h).closeCalls += 1
-			})
-			writeMu.With((s) => { (*s).Close() })
+			}
+			writeMu.With { s => (*s).Close() }
 		}
 	}
 	Transport.Custom(custom)
@@ -291,7 +291,7 @@ fun TestTransportStdTlsAndCustomPrimitives(t: ^testing.Test) {
 			.Ok(s) => s
 			.Err(_) => return false
 		}
-		var tr = match AcceptStdTlsTransport(tcp, srvCfg, "h2") {
+		let tr = match AcceptStdTlsTransport(tcp, srvCfg, "h2") {
 			.Ok(x) => x
 			.Err(_) => return false
 		}
@@ -316,7 +316,7 @@ fun TestTransportStdTlsAndCustomPrimitives(t: ^testing.Test) {
 			.Err(_) => false
 		}
 	}
-	var cliTr = match ConnectStdTlsTransport("127.0.0.1", port, cliCfg, "h2") {
+	let cliTr = match ConnectStdTlsTransport("127.0.0.1", port, cliCfg, "h2") {
 		.Ok(x) => x
 		.Err(e) => {
 			t.Fail("ConnectStdTlsTransport failed: " + e.ToString())
@@ -365,7 +365,7 @@ fun TestTransportStdTlsAndCustomPrimitives(t: ^testing.Test) {
 			.Err(_) => return false
 		}
 		let hooks = Mutex[CustomHookCounters].New(CustomHookCounters{ lastReadTimeoutMs: 0; lastWriteTimeoutMs: 0; closeCalls: 0 })
-		var tr = WrapTcpAsCustomTransport(tcp, "h2", hooks)
+		let tr = WrapTcpAsCustomTransport(tcp, "h2", hooks)
 		defer {
 			tr.Close()
 		}
@@ -390,7 +390,7 @@ fun TestTransportStdTlsAndCustomPrimitives(t: ^testing.Test) {
 		}
 	}
 	let cliHooks = Mutex[CustomHookCounters].New(CustomHookCounters{ lastReadTimeoutMs: 0; lastWriteTimeoutMs: 0; closeCalls: 0 })
-	var customTr = WrapTcpAsCustomTransport(cliTcp, "h2-custom", cliHooks)
+	let customTr = WrapTcpAsCustomTransport(cliTcp, "h2-custom", cliHooks)
 	t.Assert(!customTr.IsTls())
 	t.Equal(customTr.NegotiatedAlpn(), "h2-custom")
 	customTr.SetReadTimeoutMs(4321)
@@ -417,7 +417,7 @@ fun TestTransportStdTlsAndCustomPrimitives(t: ^testing.Test) {
 	customTr.Close()
 	l2.Close()
 	t.Assert(srvTask2.Join())
-	let hc = cliHooks.With((h) => *h)
+	let hc = cliHooks.With(h => *h)
 	t.Equal(hc.lastReadTimeoutMs, 4321)
 	t.Equal(hc.lastWriteTimeoutMs, 1234)
 	t.Equal(hc.closeCalls, 1)
@@ -434,7 +434,7 @@ fun RunH2RawMultiMiBClient(
 	totalBytes: I64,
 	upPayload: List[U8],
 	downSeed: I64,
-	clientDone: Channel[Bool]
+	clientDone: Channel[Bool],
 ) {
 	defer {
 		_ = clientDone.TrySend(true)
@@ -777,8 +777,8 @@ fun TestH2RawStreamCustomMultiMiBAndWindowUpdate(t: ^testing.Test) {
 	t.Equal(cliTr.NegotiatedAlpn(), "h2")
 	t.Equal(srvTr.NegotiatedAlpn(), "h2")
 	RunH2RawStreamMultiMiB(t, cliTr, srvTr, "custom-tls", 2 * 1024 * 1024)
-	t.Assert(cliHooks.With((h) => (*h).closeCalls) >= 1)
-	t.Assert(srvHooks.With((h) => (*h).closeCalls) >= 1)
+	t.Assert(cliHooks.With(h => (*h).closeCalls) >= 1)
+	t.Assert(srvHooks.With(h => (*h).closeCalls) >= 1)
 }
 
 // ============================================================================
@@ -996,7 +996,7 @@ fun RunH2RawFullDuplexClient(
 	totalBytes: I64,
 	upPayload: List[U8],
 	downSeed: I64,
-	clientDone: Channel[Bool]
+	clientDone: Channel[Bool],
 ) {
 	defer {
 		_ = clientDone.TrySend(true)
@@ -1099,7 +1099,7 @@ fun RunH2RawStreamFullDuplexConcurrent(
 	clientTr: Transport,
 	serverTr: Transport,
 	label: String,
-	totalBytes: I64
+	totalBytes: I64,
 ) {
 	let upSeed: I64 = 41
 	let downSeed: I64 = 97
@@ -1327,6 +1327,6 @@ fun TestH2RawStreamCustomFullDuplexConcurrent(t: ^testing.Test) {
 		}
 	}
 	RunH2RawStreamFullDuplexConcurrent(t, cliTr, srvTr, "custom-duplex", 512 * 1024)
-	t.Assert(cliHooks.With((h) => (*h).closeCalls) >= 1)
-	t.Assert(srvHooks.With((h) => (*h).closeCalls) >= 1)
+	t.Assert(cliHooks.With(h => (*h).closeCalls) >= 1)
+	t.Assert(srvHooks.With(h => (*h).closeCalls) >= 1)
 }

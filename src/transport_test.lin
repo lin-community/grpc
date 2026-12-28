@@ -94,7 +94,7 @@ fun TestTransportPlainLoopbackAndConnect(t: ^testing.Test) {
 			.Ok(s) => s
 			.Err(_) => return false
 		}
-		var tr = Transport.Plain(tcp)
+		let tr = Transport.Plain(tcp)
 		defer {
 			tr.Close()
 		}
@@ -136,13 +136,13 @@ fun TestTransportPlainLoopbackAndConnect(t: ^testing.Test) {
 		}
 		true
 	}
-	var cfg = TransportConfig{
+	let cfg = TransportConfig{
 		host: "127.0.0.1"
 		port: port
 		readTimeoutMs: 3000
 		writeTimeoutMs: 3000
 	}
-	var tr = match ConnectTransport(cfg) {
+	let tr = match ConnectTransport(cfg) {
 		.Ok(x) => x
 		.Err(e) => {
 			t.Fail("plain connect failed: " + e.ToString())
@@ -232,7 +232,7 @@ fun TestTransportPlainLoopbackAndConnect(t: ^testing.Test) {
 @When(BuildTarget.HAS_NET)
 @Test
 fun TestHttp2TlsLoopbackAlpnFlowControlAndCompaction(t: ^testing.Test) {
-	var srvCfg = match tls.TlsServerConfig.SelfSignedEd25519("localhost", ["localhost"], ["127.0.0.1"]) {
+	let srvCfg = match tls.TlsServerConfig.SelfSignedEd25519("localhost", ["localhost"], ["127.0.0.1"]) {
 		.Ok(c) => c
 		.Err(e) => {
 			t.Fail("self-signed config failed: " + e)
@@ -342,7 +342,7 @@ fun TestHttp2TlsLoopbackAlpnFlowControlAndCompaction(t: ^testing.Test) {
 @When(BuildTarget.HAS_NET)
 @Test
 fun TestGrpcTlsLoopbackUnaryStreamingAndMultiplexing(t: ^testing.Test) {
-	var srvCfg = match tls.TlsServerConfig.SelfSignedEd25519("localhost", ["localhost"], ["127.0.0.1"]) {
+	let srvCfg = match tls.TlsServerConfig.SelfSignedEd25519("localhost", ["localhost"], ["127.0.0.1"]) {
 		.Ok(c) => c
 		.Err(e) => {
 			t.Fail("self-signed config failed: " + e)
@@ -438,7 +438,7 @@ fun TestGrpcTlsLoopbackUnaryStreamingAndMultiplexing(t: ^testing.Test) {
 	let batch: List[GrpcRequest] = [
 		GrpcRequest.Unary("/tls.Echo/Unary", StringToBytes("m1"), Metadata.New()),
 		GrpcRequest.Unary("/tls.Echo/Unary", StringToBytes("m2"), Metadata.New()),
-		GrpcRequest.Unary("/tls.Echo/Unary", StringToBytes("m3"), Metadata.New())
+		GrpcRequest.Unary("/tls.Echo/Unary", StringToBytes("m3"), Metadata.New()),
 	]
 	match client.UnaryBatch(batch) {
 		.Ok(resps) => {
@@ -456,7 +456,7 @@ fun TestGrpcTlsLoopbackUnaryStreamingAndMultiplexing(t: ^testing.Test) {
 @When(BuildTarget.HAS_NET)
 @Test
 fun TestHttp2TlsRejectsUntrustedCertificateAndHostnameMismatch(t: ^testing.Test) {
-	var srvCfg = match tls.TlsServerConfig.SelfSignedEd25519("localhost", ["localhost"], ["127.0.0.1"]) {
+	let srvCfg = match tls.TlsServerConfig.SelfSignedEd25519("localhost", ["localhost"], ["127.0.0.1"]) {
 		.Ok(c) => c
 		.Err(e) => {
 			t.Fail("self-signed config failed: " + e)
@@ -500,7 +500,7 @@ fun TestHttp2TlsRejectsUntrustedCertificateAndHostnameMismatch(t: ^testing.Test)
 		.Err(e) => {
 			t.Assert(
 				e.Message().Contains("tls") || e.Message().Contains("handshake"),
-				"expected TLS rejection detail, got: " + e.Message()
+				"expected TLS rejection detail, got: " + e.Message(),
 			)
 		}
 	}
@@ -543,7 +543,7 @@ fun TestHttp2TlsRejectsUntrustedCertificateAndHostnameMismatch(t: ^testing.Test)
 		.Err(e) => {
 			t.Assert(
 				e.Message().Contains("tls") || e.Message().Contains("handshake"),
-				"expected TLS hostname rejection detail, got: " + e.Message()
+				"expected TLS hostname rejection detail, got: " + e.Message(),
 			)
 		}
 	}
@@ -585,7 +585,7 @@ fun TestHttp2TlsRejectsUntrustedCertificateAndHostnameMismatch(t: ^testing.Test)
 @When(BuildTarget.HAS_NET)
 @Test
 fun TestHttp2TlsRejectsAlpnMismatch(t: ^testing.Test) {
-	var srvCfg = match tls.TlsServerConfig.SelfSignedEd25519("localhost", ["localhost"], ["127.0.0.1"]) {
+	let srvCfg = match tls.TlsServerConfig.SelfSignedEd25519("localhost", ["localhost"], ["127.0.0.1"]) {
 		.Ok(c) => c
 		.Err(e) => {
 			t.Fail("self-signed config failed: " + e)
@@ -698,7 +698,7 @@ fun BenchTransportPlainRoundTrip1KB(b: ^testing.Bench) {
 			.Ok(c) => c
 			.Err(_) => return false
 		}
-		var tr = Transport.Plain(tcp)
+		let tr = Transport.Plain(tcp)
 		defer {
 			tr.Close()
 		}
@@ -723,10 +723,10 @@ fun BenchTransportPlainRoundTrip1KB(b: ^testing.Bench) {
 		.Ok(c) => c
 		.Err(_) => panic "bench: connect failed"
 	}
-	var tr = Transport.Plain(clientTcp)
+	let tr = Transport.Plain(clientTcp)
 	let readBuf: List[U8] = List[U8].WithCapacity(2048)
 	b.SetBytes(2048)
-	b.Iter(() => {
+	b.Iter { =>
 		match tr.WriteBytes(payload) {
 			.Ok(_) => {}
 			.Err(_) => b.Keep(false)
@@ -744,7 +744,7 @@ fun BenchTransportPlainRoundTrip1KB(b: ^testing.Bench) {
 			got += n
 		}
 		b.Keep(got)
-	})
+	}
 	tr.Close()
 	listener.Close()
 	_ = serverTask.Join()

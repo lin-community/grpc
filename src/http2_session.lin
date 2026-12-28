@@ -2,8 +2,6 @@
 
 import std.net
 
-import std.time
-
 import tls
 
 def H2Conn {
@@ -54,9 +52,9 @@ def H2Conn {
 			H2Setting.New(H2_SETTING_ENABLE_PUSH, 0u32),
 			H2Setting.New(
 				H2_SETTING_INITIAL_WINDOW_SIZE,
-				local.initialWindowSize as U32
+				local.initialWindowSize as U32,
 			),
-			H2Setting.New(H2_SETTING_MAX_FRAME_SIZE, local.maxFrameSize as U32)
+			H2Setting.New(H2_SETTING_MAX_FRAME_SIZE, local.maxFrameSize as U32),
 		]
 		_ = try conn.SendFrame(H2Frame.Settings(initSettings))
 		.Ok(conn)
@@ -105,13 +103,13 @@ def H2Conn {
 		let initSettings: List[H2Setting] = [
 			H2Setting.New(
 				H2_SETTING_MAX_CONCURRENT_STREAMS,
-				local.maxConcurrentStreams as U32
+				local.maxConcurrentStreams as U32,
 			),
 			H2Setting.New(
 				H2_SETTING_INITIAL_WINDOW_SIZE,
-				local.initialWindowSize as U32
+				local.initialWindowSize as U32,
 			),
-			H2Setting.New(H2_SETTING_MAX_FRAME_SIZE, local.maxFrameSize as U32)
+			H2Setting.New(H2_SETTING_MAX_FRAME_SIZE, local.maxFrameSize as U32),
 		]
 		_ = try conn.SendFrame(H2Frame.Settings(initSettings))
 		.Ok(conn)
@@ -184,7 +182,7 @@ def H2Conn {
 		method: String,
 		path: String,
 		authority: String,
-		headers: List[HpackHeader]
+		headers: List[HpackHeader],
 	) -> H2RawStream ! H2Error {
 		var sess = self.IntoRawSession()
 		sess.OpenRawStream(method, path, authority, headers)

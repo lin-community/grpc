@@ -96,7 +96,7 @@ def H2Request {
 		streamId: U32,
 		rawHeaders: List[HpackHeader],
 		body: List[U8],
-		trailers: List[HpackHeader]
+		trailers: List[HpackHeader],
 	) -> H2Request {
 		let split = SplitPseudoHeaders(rawHeaders)
 		H2Request{
@@ -169,7 +169,7 @@ def H2Response {
 		streamId: U32,
 		rawHeaders: List[HpackHeader],
 		body: List[U8],
-		trailers: List[HpackHeader]
+		trailers: List[HpackHeader],
 	) -> H2Response {
 		let split = SplitPseudoHeaders(rawHeaders)
 		let status = match ParseAsciiInt(split.0.GetOr(":status", "")) {

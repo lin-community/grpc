@@ -9,6 +9,7 @@ rev = "85d7ba96eff411ea767dd1dcc6301889638f0abc"
 pkg = "lin-community/crypto"
 version = "0.1.7"
 registry = "https://linlang-dev.github.io/packages"
+deps = ["hmac"]
 
 [[package]]
 name = "hmac"
@@ -36,3 +37,4 @@ rev = "1e8b2b88c0faf3bfdf649e7b650f3b40b5a0bb9a"
 pkg = "lin-community/tls"
 version = "0.2.0"
 registry = "https://linlang-dev.github.io/packages"
+deps = ["crypto", "pqc"]

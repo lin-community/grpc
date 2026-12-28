@@ -1,5 +1,3 @@
-import std.encoding
-
 /// Parses a gRPC `grpc-timeout` header value (`H`/`M`/`S`/`m`/`u`/`n`) into nanoseconds.
 pub fun ParseGrpcTimeoutNs(s: String) -> I64 ! GrpcError {
 	let n = s.Len()

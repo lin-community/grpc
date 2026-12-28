@@ -1,5 +1,3 @@
-import core.atomic
-
 /// Returns the shared Huffman codec singleton, initializing its tables on first use.
 fun GetHuffmanCodec() -> HuffmanCodec {
 	// SAFETY: accessed exclusively while holding hpackHuffmanLock; immutable once published.
@@ -290,7 +288,7 @@ def HpackEncoder {
 		idx: I64,
 		prefixBits: I64,
 		firstMask: U8,
-		huffman: Bool
+		huffman: Bool,
 	) {
 		EncodePrefixInt(buf, prefixBits, firstMask, idx)
 		if idx == 0 {
@@ -307,7 +305,7 @@ def HpackEncoder {
 		name: String,
 		value: String,
 		indexing: HpackIndexing,
-		huffman: Bool
+		huffman: Bool,
 	) {
 		self.FlushPendingSizeUpdates(buf)
 		let matchRes = self.LookupTable(name, value)
