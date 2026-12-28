@@ -428,11 +428,104 @@ fun TestTransportStdTlsAndCustomPrimitives(t: ^testing.Test) {
 // Shared Multi-MiB H2RawStream Bidirectional Helper
 // ============================================================================
 
+fun RunH2RawMultiMiBClient(
+	t: ^testing.Test,
+	clientTr: Transport,
+	label: String,
+	totalBytes: I64,
+	upPayload: List[U8],
+	downSeed: I64,
+	clientDone: Channel[Bool]
+) {
+	defer {
+		_ = clientDone.TrySend(true)
+	}
+	var cConn = match H2Conn.ClientHandshakeTransport(clientTr) {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail(label + ": client handshake failed: " + e.Message())
+			return
+		}
+	}
+	defer {
+		cConn.Close()
+	}
+	var cStream = match cConn.OpenRawStream("POST", "/raw/tunnel", "relay.example", [HpackHeader.New("x-transport-mode", label)]) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail(label + ": OpenRawStream failed: " + e.Message())
+			return
+		}
+	}
+	// Stream multi-MiB upload in 64 KiB slices + trailers.
+	var off: I64 = 0
+	for off < totalBytes {
+		let end = if off + 65536 < totalBytes {
+			off + 65536
+		} else {
+			totalBytes
+		}
+		match cStream.WriteData(upPayload.AsSlice()[off..end], false) {
+			.Ok(_) => {}
+			.Err(e) => {
+				t.Fail(label + ": client WriteData failed: " + e.Message())
+				return
+			}
+		}
+		off = end
+	}
+	match cStream.SendTrailers([HpackHeader.New("x-client-trailer", "up-done")]) {
+		.Ok(_) => {}
+		.Err(e) => {
+			t.Fail(label + ": client SendTrailers failed: " + e.Message())
+			return
+		}
+	}
+
+	// Read multi-MiB download from server.
+	let downRecv = List[U8].WithCapacity(totalBytes)
+	for {
+		match cStream.ReadData(16384) {
+			.Ok(chunk) => {
+				if chunk.Len() == 0 {
+					break
+				}
+				downRecv.AppendAll(chunk)
+			}
+			.Err(e) => {
+				t.Fail(label + ": client ReadData failed: " + e.Message())
+				return
+			}
+		}
+	}
+	t.Assert(VerifyDeterministicPayload(downRecv, totalBytes, downSeed), label + ": download payload mismatch")
+	t.Equal(cStream.ResponseStatus(), 200)
+	match FindHeaderValue(cStream.ResponseHeaders(), "x-raw-server") {
+		.Some(v) => t.Equal(v, label)
+		.None => t.Fail(label + ": missing x-raw-server response header")
+	}
+	match FindHeaderValue(cStream.Trailers(), "x-server-trailer") {
+		.Some(v) => t.Equal(v, "down-done")
+		.None => t.Fail(label + ": missing x-server-trailer")
+	}
+	t.Assert(cStream.IsLocalEnded())
+	t.Assert(cStream.IsRemoteEnded())
+
+	let cliStats = cStream.FlowStats()
+	t.Assert(cliStats.connWindowUpdatesRecv >= 30, label + ": expected client connWindowUpdatesRecv >= 30")
+	t.Assert(cliStats.streamWindowUpdatesRecv >= 30, label + ": expected client streamWindowUpdatesRecv >= 30")
+	t.Assert(cliStats.connWindowUpdatesSent >= 30, label + ": expected client connWindowUpdatesSent >= 30")
+	t.Assert(cliStats.streamWindowUpdatesSent >= 30, label + ": expected client streamWindowUpdatesSent >= 30")
+
+	cStream.Close()
+}
+
 fun RunH2RawStreamMultiMiB(t: ^testing.Test, clientTr: Transport, serverTr: Transport, label: String, totalBytes: I64) {
 	let upSeed: I64 = 17
 	let downSeed: I64 = 73
 	let upPayload = MakeDeterministicPayload(totalBytes, upSeed)
 	let downPayload = MakeDeterministicPayload(totalBytes, downSeed)
+	let clientDone = Channel[Bool].New(1)
 
 	let serverTask = spawn {
 		var sConn = match H2Conn.ServerHandshakeTransport(serverTr) {
@@ -518,88 +611,12 @@ fun RunH2RawStreamMultiMiB(t: ^testing.Test, clientTr: Transport, serverTr: Tran
 				srvStatsEnd.connWindowUpdatesRecv.ToString() + " stream=" +
 				srvStatsEnd.streamWindowUpdatesRecv.ToString()
 		}
+		_ = clientDone.RecvTimeoutMs(10000)
 		stream.Close()
 		""
 	}
 
-	var cConn = match H2Conn.ClientHandshakeTransport(clientTr) {
-		.Ok(c) => c
-		.Err(e) => {
-			t.Fail(label + ": client handshake failed: " + e.Message())
-			return
-		}
-	}
-	defer {
-		cConn.Close()
-	}
-	var cStream = match cConn.OpenRawStream("POST", "/raw/tunnel", "relay.example", [HpackHeader.New("x-transport-mode", label)]) {
-		.Ok(s) => s
-		.Err(e) => {
-			t.Fail(label + ": OpenRawStream failed: " + e.Message())
-			return
-		}
-	}
-	// Stream multi-MiB upload in 64 KiB slices + trailers.
-	var off: I64 = 0
-	for off < totalBytes {
-		let end = if off + 65536 < totalBytes {
-			off + 65536
-		} else {
-			totalBytes
-		}
-		match cStream.WriteData(upPayload.AsSlice()[off..end], false) {
-			.Ok(_) => {}
-			.Err(e) => {
-				t.Fail(label + ": client WriteData failed: " + e.Message())
-				return
-			}
-		}
-		off = end
-	}
-	match cStream.SendTrailers([HpackHeader.New("x-client-trailer", "up-done")]) {
-		.Ok(_) => {}
-		.Err(e) => {
-			t.Fail(label + ": client SendTrailers failed: " + e.Message())
-			return
-		}
-	}
-
-	// Read multi-MiB download from server.
-	let downRecv = List[U8].WithCapacity(totalBytes)
-	for {
-		match cStream.ReadData(16384) {
-			.Ok(chunk) => {
-				if chunk.Len() == 0 {
-					break
-				}
-				downRecv.AppendAll(chunk)
-			}
-			.Err(e) => {
-				t.Fail(label + ": client ReadData failed: " + e.Message())
-				return
-			}
-		}
-	}
-	t.Assert(VerifyDeterministicPayload(downRecv, totalBytes, downSeed), label + ": download payload mismatch")
-	t.Equal(cStream.ResponseStatus(), 200)
-	match FindHeaderValue(cStream.ResponseHeaders(), "x-raw-server") {
-		.Some(v) => t.Equal(v, label)
-		.None => t.Fail(label + ": missing x-raw-server response header")
-	}
-	match FindHeaderValue(cStream.Trailers(), "x-server-trailer") {
-		.Some(v) => t.Equal(v, "down-done")
-		.None => t.Fail(label + ": missing x-server-trailer")
-	}
-	t.Assert(cStream.IsLocalEnded())
-	t.Assert(cStream.IsRemoteEnded())
-
-	let cliStats = cStream.FlowStats()
-	t.Assert(cliStats.connWindowUpdatesRecv >= 30, label + ": expected client connWindowUpdatesRecv >= 30")
-	t.Assert(cliStats.streamWindowUpdatesRecv >= 30, label + ": expected client streamWindowUpdatesRecv >= 30")
-	t.Assert(cliStats.connWindowUpdatesSent >= 30, label + ": expected client connWindowUpdatesSent >= 30")
-	t.Assert(cliStats.streamWindowUpdatesSent >= 30, label + ": expected client streamWindowUpdatesSent >= 30")
-
-	cStream.Close()
+	RunH2RawMultiMiBClient(t, clientTr, label, totalBytes, upPayload, downSeed, clientDone)
 	let srvErr = serverTask.Join()
 	t.Equal(srvErr, "")
 }
