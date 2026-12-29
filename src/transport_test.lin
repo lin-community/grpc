@@ -792,10 +792,12 @@ fun TestTransportWritePairH2Data64KiB(t: ^testing.Test) {
 		writeTimeoutMs: 5000
 	}))
 	t.AssertOk(tr.WritePair(hdr.AsSlice(), body.AsSlice()))
+	// Wait for receiver to accept and drain all bytes before closing socket/listener
+	// (closing listener before Accept() can race on Linux loopback and return 0 bytes).
+	let received = rxTask.Join()
 	tr.Close()
 	listener.Close()
 
-	let received = rxTask.Join()
 	t.Equal(received.Len(), expected.Len(), "H2 vectored frame byte length mismatch")
 	AssertSlicesEq(t, received, expected, "H2 64KiB DATA vectored write")
 }

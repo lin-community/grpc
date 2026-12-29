@@ -64,9 +64,10 @@ fun TestTortureWriteVectoredLargeFramesLoopback(t: ^testing.Test) {
 		segs[4].AsSlice(),
 	]
 	t.AssertOk(cli.WriteVectored(slices[0..5]))
+	// Wait for receiver to accept and drain all bytes before closing socket/listener.
+	let gotVec = rxTask.Join()
 	cli.Close()
 	listener.Close()
-	let gotVec = rxTask.Join()
 	t.Equal(gotVec.Len(), expected.Len())
 	t.Assert(gotVec.AsSlice() == expected.AsSlice(), "WriteVectored 144 KiB byte-for-byte mismatch")
 
