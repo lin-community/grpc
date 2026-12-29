@@ -1,0 +1,567 @@
+@file:When(BuildTarget.IS_TEST && BuildTarget.HAS_NET)
+
+import std.net
+import std.testing
+import std.time
+
+// ============================================================================
+// >= 64 KiB WriteVectored / WritePair / H2Conn Loopback Round-Trip Torture
+// ============================================================================
+
+@Test
+fun TestTortureWriteVectoredLargeFramesLoopback(t: ^testing.Test) {
+	// 1. Multi-slice WriteVectored (>= 128 KiB total across 5 slices, including empty slice) over TCP loopback.
+	let segSizes: List[I64] = [9, 32768, 0, 65536, 49152]
+	var totalBytes: I64 = 0
+	let expected = List[U8].WithCapacity(150000)
+	let segs: List[List[U8]] = []
+	var s: I64 = 0
+	for s < segSizes.Len() {
+		let sz = segSizes[s]
+		let seg = List[U8].WithCapacity(sz)
+		var k: I64 = 0
+		for k < sz {
+			let b = ((totalBytes + k) * 37 + s * 13 & 0xFF) as U8
+			seg.Push(b)
+			expected.Push(b)
+			k += 1
+		}
+		totalBytes += sz
+		segs.Push(seg)
+		s += 1
+	}
+
+	var listener = t.AssertOk(net.TcpListener.Listen(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0u16)))
+	let port = listener.Port() as I64
+	let rxTask = spawn {
+		var srv = match listener.Accept() {
+			.Ok(conn) => conn
+			.Err(_) => return List[U8].New()
+		}
+		defer {
+			srv.Close()
+		}
+		let got = List[U8].WithCapacity(totalBytes)
+		for got.Len() < totalBytes {
+			let n = match srv.Read(got, totalBytes - got.Len()) {
+				.Ok(v) => v
+				.Err(_) => 0
+			}
+			if n <= 0 {
+				break
+			}
+		}
+		got
+	}
+	let cli = t.AssertOk(ConnectTransport(TransportConfig{
+		host: "127.0.0.1"
+		port: port
+		readTimeoutMs: 5000
+		writeTimeoutMs: 5000
+	}))
+	let slices: Array[Slice[U8], 5] = [
+		segs[0].AsSlice(), segs[1].AsSlice(), segs[2].AsSlice(), segs[3].AsSlice(),
+		segs[4].AsSlice(),
+	]
+	t.AssertOk(cli.WriteVectored(slices[0..5]))
+	cli.Close()
+	listener.Close()
+	let gotVec = rxTask.Join()
+	t.Equal(gotVec.Len(), expected.Len())
+	t.Assert(gotVec.AsSlice() == expected.AsSlice(), "WriteVectored 144 KiB byte-for-byte mismatch")
+
+	// 2. Full H2Conn single >= 64 KiB (96 KiB) DATA frame via SendFramePair -> WritePair -> WriteAllVectored!
+	let bigFrameLen: I64 = 98_304 // 96 KiB (> 64 KiB)
+	let bigPayload = List[U8].WithCapacity(bigFrameLen)
+	var i: I64 = 0
+	for i < bigFrameLen {
+		bigPayload.Push(((i * 29 + 7) % 251) as U8)
+		i += 1
+	}
+
+	var h2Listener = t.AssertOk(net.TcpListener.Listen(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0u16)))
+	let h2Port = h2Listener.Port() as I64
+	let srvTask = spawn {
+		let tcp = match h2Listener.Accept() {
+			.Ok(c) => c
+			.Err(_) => return List[U8].New()
+		}
+		var srvConn = match H2Conn.ServerHandshake(tcp) {
+			.Ok(c) => c
+			.Err(_) => return List[U8].New()
+		}
+		defer {
+			srvConn.Close()
+		}
+		srvConn.SetReadTimeoutMs(5000)
+		srvConn.SetWriteTimeoutMs(5000)
+		// Advertise 128 KiB MAX_FRAME_SIZE and 256 KiB flow-control windows so client sends ONE 96 KiB frame!
+		srvConn.localSettings.maxFrameSize = 131_072
+		srvConn.localSettings.initialWindowSize = 262_144
+		srvConn.flow.localInitialWindowSize = 262_144
+		let winDelta = 262_144 - H2_DEFAULT_WINDOW_SIZE
+		srvConn.flow.CreditConnRecvWindow(winDelta)
+		_ = srvConn.SendFrame(H2Frame.Settings([
+			H2Setting.New(H2_SETTING_MAX_FRAME_SIZE, 131_072u32),
+			H2Setting.New(H2_SETTING_INITIAL_WINDOW_SIZE, 262_144u32),
+		]))
+		_ = srvConn.SendWindowUpdate(0u32, winDelta)
+
+		let received = List[U8].WithCapacity(bigFrameLen)
+		var sawSingleBigFrame = false
+		for {
+			match srvConn.ReadEvent() {
+				.Ok(.Headers(_, _, _)) => {}
+				.Ok(.Data(_, chunk, endStream)) => {
+					if chunk.Len() == bigFrameLen {
+						sawSingleBigFrame = true
+					}
+					received.AppendSlice(chunk.AsSlice())
+					if endStream {
+						break
+					}
+				}
+				_ => break
+			}
+		}
+		if !sawSingleBigFrame {
+			return List[U8].New()
+		}
+		received
+	}
+
+	let cliTcp = t.AssertOk(net.TcpStream.Connect(net.SocketAddr.New(net.IpAddr.LocalhostV4(), h2Port as U16)))
+	var cliConn = t.AssertOk(H2Conn.ClientHandshake(cliTcp))
+	defer {
+		cliConn.Close()
+	}
+	cliConn.SetReadTimeoutMs(5000)
+	cliConn.SetWriteTimeoutMs(5000)
+	// Drain server's initial SETTINGS, custom 128 KiB SETTINGS, and conn WINDOW_UPDATE.
+	var steps: I64 = 0
+	for steps < 10 && (cliConn.peerSettings.maxFrameSize < 131_072 || cliConn.flow.connSendWindow < 200_000) {
+		_ = t.AssertOk(cliConn.ProcessOneFrame())
+		steps += 1
+	}
+	t.Equal(cliConn.peerSettings.maxFrameSize, 131_072)
+	t.Assert(cliConn.flow.connSendWindow >= bigFrameLen)
+
+	t.AssertOk(cliConn.SendHeaders(
+		1u32,
+		[
+			HpackHeader.New(":method", "POST"),
+			HpackHeader.New(":scheme", "http"),
+			HpackHeader.New(":path", "/vectored-96k"),
+			HpackHeader.New(":authority", "localhost"),
+		],
+		false,
+	))
+	t.AssertOk(cliConn.SendData(1u32, bigPayload, true))
+	let srvGot = srvTask.Join()
+	h2Listener.Close()
+	t.Equal(srvGot.Len(), bigFrameLen, "expected single 96 KiB vectored HTTP/2 DATA frame")
+	t.Assert(srvGot.AsSlice() == bigPayload.AsSlice(), "96 KiB HTTP/2 DATA frame byte mismatch")
+}
+
+// ============================================================================
+// Wire-Level HTTP/2 Security & Protocol Violation Loopback Torture
+// ============================================================================
+
+fun RunRawH2ViolationCase(t: ^testing.Test, sendAttack: (var H2Conn) -> Unit, expectCompressionErr: Bool) {
+	var srv = t.AssertOk(H2Server.Bind("127.0.0.1", 0))
+	defer {
+		srv.Close()
+	}
+	let port = srv.Port()
+	let srvTask = spawn {
+		match srv.ServeOne((_: H2Request) => H2Response.New(200, [], [], [])) {
+			.Err(.CompressionError(_)) => expectCompressionErr
+			.Err(.ProtocolError(_)) => !expectCompressionErr
+			_ => false
+		}
+	}
+	var cli = t.AssertOk(H2Client.Connect("127.0.0.1", port))
+	cli.SetReadTimeoutMs(3000)
+	cli.SetWriteTimeoutMs(3000)
+	var conn = cli.conn
+	sendAttack(var conn)
+	let rejected = srvTask.Join()
+	t.Assert(rejected, "server must reject malicious wire frame with expected H2Error")
+	conn.Close()
+}
+
+@Test
+fun TestTortureHttp2WireProtocolRejectionsLoopback(t: ^testing.Test) {
+	// 1. HPACK bomb HEADERS frame (4096B entry repeated 20 times > 64 KiB maxHeaderListSize).
+	RunRawH2ViolationCase(
+		t,
+		(var conn: H2Conn) => {
+			var enc = HpackEncoder.WithMaxTableSize(4096)
+			enc.SetUseHuffman(false)
+			let sb = StringBuilder.New()
+			var i: I64 = 0
+			for i < 4058 {
+				sb.AppendByte(b'x')
+				i += 1
+			}
+			let seed = enc.Encode([HpackHeader.New("x-bomb", sb.Build())])
+			let blk = List[U8].WithCapacity(seed.Len() + 32)
+			blk.AppendSlice(seed.AsSlice())
+			i = 0
+			for i < 20 {
+				blk.Push(0xBEu8)
+				i += 1
+			}
+			_ = conn.SendFrame(H2Frame.Headers(1u32, blk, true, true))
+		},
+		true,
+	)
+
+	// 2. RST_STREAM on idle stream must be rejected with ProtocolError (RFC 9113 §6.4).
+	RunRawH2ViolationCase(
+		t,
+		(var conn: H2Conn) => {
+			_ = conn.SendFrame(H2Frame.RstStream(9u32, .Cancel))
+		},
+		false,
+	)
+
+	// 3. WINDOW_UPDATE on idle stream must be rejected with ProtocolError (RFC 9113 §6.9).
+	RunRawH2ViolationCase(
+		t,
+		(var conn: H2Conn) => {
+			_ = conn.SendFrame(H2Frame.WindowUpdate(9u32, 1024u32))
+		},
+		false,
+	)
+
+	// 4. PUSH_PROMISE frame must be rejected with ProtocolError.
+	RunRawH2ViolationCase(
+		t,
+		(var conn: H2Conn) => {
+			_ = conn.SendFrame(H2Frame.New(.PushPromise, H2_FLAG_END_HEADERS, 1u32, [0u8, 0u8, 0u8, 2u8, 0x82u8]))
+		},
+		false,
+	)
+
+	// 5. Client-initiated even stream ID (2) must be rejected with ProtocolError (RFC 9113 §5.1.1).
+	RunRawH2ViolationCase(
+		t,
+		(var conn: H2Conn) => {
+			var enc = HpackEncoder.New()
+			let blk = enc.Encode([
+				HpackHeader.New(":method", "POST"),
+				HpackHeader.New(":scheme", "http"),
+				HpackHeader.New(":path", "/even"),
+			])
+			_ = conn.SendFrame(H2Frame.Headers(2u32, blk, true, true))
+		},
+		false,
+	)
+
+	// 6. Header value CRLF injection in raw HPACK HEADERS must be rejected with ProtocolError.
+	RunRawH2ViolationCase(
+		t,
+		(var conn: H2Conn) => {
+			var enc = HpackEncoder.New()
+			let blk = enc.Encode([
+				HpackHeader.New(":method", "POST"),
+				HpackHeader.New(":scheme", "http"),
+				HpackHeader.New(":path", "/crlf"),
+				HpackHeader.New("x-evil", "val\r\nx-injected: 1"),
+			])
+			_ = conn.SendFrame(H2Frame.Headers(1u32, blk, true, true))
+		},
+		false,
+	)
+}
+
+// ============================================================================
+// gRPC Deadline Propagation, Expiration, & Client Metadata Guard Loopback
+// ============================================================================
+
+@Test
+fun TestTortureGrpcDeadlinePropagationAndExpirationLoopback(t: ^testing.Test) {
+	var srv = t.AssertOk(GrpcServer.Bind("127.0.0.1", 0))
+	defer {
+		srv.Close()
+	}
+	let port = srv.Port()
+
+	srv.RegisterUnary("/torture.Clock/Fast", (req: GrpcRequest) => {
+		var tr = Metadata.New()
+		tr.Set("x-got-timeout-ns", req.timeoutNs.ToString())
+		GrpcResponse.OkWithMetadata(req.payload, Metadata.New(), tr)
+	})
+	srv.RegisterUnary("/torture.Clock/Slow", (req: GrpcRequest) => {
+		time.Sleep(time.Duration.FromMillis(60))
+		GrpcResponse.Ok(req.payload)
+	})
+
+	let srvTask = spawn {
+		_ = srv.ServeOne()
+	}
+
+	var cli = t.AssertOk(GrpcClient.Connect("127.0.0.1", port))
+	cli.SetTimeoutNs(5_000_000_000) // 5 seconds
+
+	// 1. Outgoing CRLF metadata fails closed client-side BEFORE hitting the wire.
+	var evilMd = Metadata.New()
+	evilMd.Set("x-hdr", "safe\r\ninjected: bad")
+	match cli.Unary("/torture.Clock/Fast", StringToBytes("hi"), evilMd) {
+		.Err(ge) => t.Assert(ge.status == .InvalidArgument)
+		.Ok(_) => t.Fail("client must reject CRLF metadata before sending")
+	}
+
+	// 2. Fast call with 5s timeout propagates exact timeoutNs and succeeds.
+	let okResp = t.AssertOk(cli.Unary("/torture.Clock/Fast", StringToBytes("ping"), Metadata.New()))
+	t.Equal(BytesToString(okResp.payload), "ping")
+	match okResp.trailers.Get("x-got-timeout-ns") {
+		.Some(v) => t.Equal(v, "5000000000")
+		.None => t.Fail("missing x-got-timeout-ns trailer")
+	}
+
+	// 3. Slow handler exceeding tight 15ms deadline returns DeadlineExceeded.
+	cli.SetTimeoutNs(15_000_000) // 15 ms
+	match cli.Unary("/torture.Clock/Slow", StringToBytes("late"), Metadata.New()) {
+		.Err(ge) => t.Assert(ge.status == .DeadlineExceeded, "expected DeadlineExceeded, got: " + ge.Format())
+		.Ok(_) => t.Fail("slow handler exceeding 15ms deadline must return DeadlineExceeded")
+	}
+
+	cli.Close()
+	srvTask.Join()
+}
+
+// ============================================================================
+// Concurrent --race Stress: Multi-Client gRPC + Full-Duplex H2RawSession
+// ============================================================================
+
+@Test
+fun TestTortureConcurrentGrpcAndRawH2RaceStress(t: ^testing.Test) {
+	// Part A: Multi-client concurrent gRPC server stress (6 concurrent clients x 8 RPCs each).
+	var srv = t.AssertOk(GrpcServer.Bind("127.0.0.1", 0))
+	let port = srv.Port()
+	srv.RegisterUnary("/stress.Echo/Unary", (req: GrpcRequest) => {
+		var hdr = Metadata.New()
+		if let .Some(cid) = req.metadata.Get("x-client-id") {
+			hdr.Set("x-echo-client", cid)
+		}
+		if let .Some(tok) = req.metadata.GetBin("tok-bin") {
+			hdr.SetBin("echo-tok-bin", tok)
+		}
+		GrpcResponse.OkWithMetadata(req.payload, hdr, Metadata.New())
+	})
+	srv.RegisterUnary("/stress.Echo/Fail", (req: GrpcRequest) => {
+		GrpcResponse.Error(.FailedPrecondition, "err 100%:" + BytesToString(req.payload))
+	})
+
+	let srvTask = spawn {
+		_ = srv.Serve()
+	}
+
+	let clientCount: I64 = 6
+	let tasks: List[Task[Bool]] = []
+	var c: I64 = 0
+	for c < clientCount {
+		let cid = c
+		let task = spawn {
+			var cli = match GrpcClient.Connect("127.0.0.1", port) {
+				.Ok(x) => x
+				.Err(_) => return false
+			}
+			defer {
+				cli.Close()
+			}
+			// Multiplexed batch per client
+			let batch: List[GrpcRequest] = []
+			var r: I64 = 0
+			for r < 6 {
+				var md = Metadata.New()
+				md.Set("x-client-id", "c-" + cid.ToString())
+				md.SetBin("tok", [cid as U8, r as U8, 0xA5u8])
+				let path = if r % 3 == 2 {
+					"/stress.Echo/Fail"
+				} else {
+					"/stress.Echo/Unary"
+				}
+				batch.Push(GrpcRequest.Unary(path, StringToBytes("msg-" + cid.ToString() + "-" + r.ToString()), md))
+				r += 1
+			}
+			let resps = match cli.UnaryBatch(batch) {
+				.Ok(rs) => rs
+				.Err(_) => return false
+			}
+			if resps.Len() != 6 {
+				return false
+			}
+			r = 0
+			for r < 6 {
+				let expectedStr = "msg-" + cid.ToString() + "-" + r.ToString()
+				if r % 3 == 2 {
+					if resps[r].status != .FailedPrecondition {
+						return false
+					}
+					if resps[r].message != "err 100%:" + expectedStr {
+						return false
+					}
+				} else {
+					if resps[r].status != .Ok {
+						return false
+					}
+					if BytesToString(resps[r].payload) != expectedStr {
+						return false
+					}
+					match resps[r].headers.Get("x-echo-client") {
+						.Some(v) => {
+							if v != "c-" + cid.ToString() {
+								return false
+							}
+						}
+						.None => return false
+					}
+				}
+				r += 1
+			}
+			true
+		}
+		tasks.Push(task)
+		c += 1
+	}
+
+	var okCount: I64 = 0
+	c = 0
+	for c < tasks.Len() {
+		if tasks[c].Join() {
+			okCount += 1
+		}
+		c += 1
+	}
+	srv.Close()
+	_ = srvTask.Join()
+	t.Equal(okCount, clientCount, "all concurrent gRPC stress clients must succeed cleanly")
+
+	// Part B: Concurrent full-duplex H2RawSession stress (4 streams x 72 KiB each direction simultaneously).
+	var rawListener = t.AssertOk(net.TcpListener.Listen(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0u16)))
+	let rawPort = rawListener.Port()
+	let streamCount: I64 = 4
+	let payloadLen: I64 = 73_728 // 72 KiB (> 64 KiB default window)
+
+	let rawSrvTask = spawn {
+		let tcp = match rawListener.Accept() {
+			.Ok(s) => s
+			.Err(_) => return false
+		}
+		var sess = match H2RawSession.ServerHandshake(tcp) {
+			.Ok(s) => s
+			.Err(_) => return false
+		}
+		defer {
+			sess.Close()
+		}
+		let handlers: List[Task[Bool]] = []
+		var k: I64 = 0
+		for k < streamCount {
+			var st = match sess.AcceptRawStream() {
+				.Ok(s) => s
+				.Err(_) => return false
+			}
+			let h = spawn {
+				var sMut = st
+				if let .Err(_) = sMut.SendResponseHeaders(200, [HpackHeader.New("x-raw", "stress")], false) {
+					return false
+				}
+				let buf = List[U8].WithCapacity(payloadLen)
+				for {
+					match sMut.ReadData(16384) {
+						.Ok(chunk) => {
+							if chunk.Len() == 0 {
+								break
+							}
+							buf.AppendSlice(chunk.AsSlice())
+						}
+						.Err(_) => return false
+					}
+				}
+				if let .Err(_) = sMut.WriteData(buf.AsSlice(), true) {
+					return false
+				}
+				sMut.Close()
+				buf.Len() == payloadLen
+			}
+			handlers.Push(h)
+			k += 1
+		}
+		var allOk = true
+		k = 0
+		for k < handlers.Len() {
+			if !handlers[k].Join() {
+				allOk = false
+			}
+			k += 1
+		}
+		allOk
+	}
+
+	let rawCliTcp = t.AssertOk(net.TcpStream.Connect(net.SocketAddr.New(net.IpAddr.LocalhostV4(), rawPort)))
+	var cliSess = t.AssertOk(H2RawSession.ClientHandshake(rawCliTcp))
+	let cliWorkers: List[Task[Bool]] = []
+	var w: I64 = 0
+	for w < streamCount {
+		let seed = w + 1
+		let sessSnap = cliSess
+		let worker = spawn {
+			var sessRef = sessSnap
+			var st = match sessRef.OpenRawStream("POST", "/raw/" + seed.ToString(), "localhost", []) {
+				.Ok(s) => s
+				.Err(_) => return false
+			}
+			let data = List[U8].WithCapacity(payloadLen)
+			var idx: I64 = 0
+			for idx < payloadLen {
+				data.Push(((idx * 17 + seed * 43) % 251) as U8)
+				idx += 1
+			}
+			let writerSt = st
+			let writeTask = spawn {
+				var ws = writerSt
+				match ws.WriteData(data.AsSlice(), true) {
+					.Ok(_) => true
+					.Err(_) => false
+				}
+			}
+			let got = List[U8].WithCapacity(payloadLen)
+			for {
+				match st.ReadData(16384) {
+					.Ok(chunk) => {
+						if chunk.Len() == 0 {
+							break
+						}
+						got.AppendSlice(chunk.AsSlice())
+					}
+					.Err(_) => {
+						_ = writeTask.Join()
+						return false
+					}
+				}
+			}
+			let wroteOk = writeTask.Join()
+			st.Close()
+			wroteOk && got.Len() == payloadLen && got.AsSlice() == data.AsSlice()
+		}
+		cliWorkers.Push(worker)
+		w += 1
+	}
+
+	var rawOk: I64 = 0
+	w = 0
+	for w < cliWorkers.Len() {
+		if cliWorkers[w].Join() {
+			rawOk += 1
+		}
+		w += 1
+	}
+	t.Equal(rawOk, streamCount, "all concurrent full-duplex H2RawSession streams must verify byte-for-byte")
+	t.Assert(rawSrvTask.Join(), "H2RawSession server stress task must succeed")
+	cliSess.Close()
+	rawListener.Close()
+}

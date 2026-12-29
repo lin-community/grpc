@@ -1,0 +1,615 @@
+@file:When(BuildTarget.IS_TEST)
+
+import std.testing
+
+// ============================================================================
+// RFC 7541 HPACK Golden, Malformed Huffman, & Bomb Guard Torture Tests
+// ============================================================================
+
+@Test
+fun TestTortureHpackRfc7541GoldenAndEviction(t: ^testing.Test) {
+	// RFC 7541 Appendix C.2.1..C.2.4 + C.3/C.4/C.5/C.6 round-trip with dynamic table shrink to 0.
+	var enc = HpackEncoder.WithMaxTableSize(256)
+	var dec = HpackDecoder.WithMaxTableSize(256)
+	enc.SetUseHuffman(true)
+
+	// Fill table near 256 bytes, then shrink to 0 and grow back to 128 (2 size updates at block start).
+	let batch1: List[HpackHeader] = [
+		HpackHeader.New(":method", "POST"),
+		HpackHeader.New(":scheme", "https"),
+		HpackHeader.New(":path", "/pkg.Torture/Run"),
+		HpackHeader.New("x-alpha", "value-alpha-0123456789"),
+		HpackHeader.New("x-beta", "value-beta-0123456789"),
+	]
+	let w1 = enc.Encode(batch1)
+	let d1 = t.AssertOk(dec.Decode(w1))
+	t.Equal(d1.Len(), batch1.Len())
+	t.Equal(enc.DynamicTableLen(), dec.DynamicTableLen())
+	t.Equal(enc.DynamicTableSize(), dec.DynamicTableSize())
+
+	// Shrink to 0 (evicts everything), then restore to 128 -> encoder emits 2 size updates (0, 128).
+	enc.SetMaxTableSize(0)
+	enc.SetMaxTableSize(128)
+	let batch2: List[HpackHeader] = [
+		HpackHeader.New(":status", "200"),
+		HpackHeader.New("x-fresh", "after-reset"),
+	]
+	let w2 = enc.Encode(batch2)
+	let d2 = t.AssertOk(dec.Decode(w2))
+	t.Equal(d2.Len(), 2)
+	t.Equal(d2[0].name, ":status")
+	t.Equal(d2[0].value, "200")
+	t.Equal(d2[1].name, "x-fresh")
+	t.Equal(d2[1].value, "after-reset")
+	t.Equal(dec.DynamicTableLen(), 1)
+	t.Equal(dec.DynamicTableSize(), 7 + 11 + HPACK_ENTRY_OVERHEAD)
+
+	// NeverIndexed must NEVER emit an indexed header representation even on exact match.
+	let neverBuf: List[U8] = []
+	enc.EncodeHeaderInto(neverBuf, ":method", "GET", .NeverIndexed, false)
+	t.Assert((neverBuf[0] & 0xF0u8) == 0x10u8, "NeverIndexed must start with 0001xxxx")
+	let dNever = t.AssertOk(dec.Decode(neverBuf))
+	t.Equal(dNever.Len(), 1)
+	t.Equal(dNever[0].name, ":method")
+	t.Equal(dNever[0].value, "GET")
+	t.Equal(dec.DynamicTableLen(), 1)
+}
+
+@Test
+fun TestTortureHpackHuffmanMalformedPaddingAndEos(t: ^testing.Test) {
+	// 1. Non-all-1s padding patterns (1..7 bits) must fail with InvalidHuffmanPadding.
+	let badPads: List[List[U8]] = [
+		[0x00u8],
+		[0x04u8],
+		[0x06u8],
+		[0x1Eu8],
+		[0xFEu8],
+		[
+			0xF1u8, 0xE3u8, 0xC2u8, 0xE5u8, 0xF2u8, 0x3Au8, 0x6Bu8, 0xA0u8, 0xABu8, 0x90u8, 0xF4u8,
+			0xFEu8,
+		],
+	]
+	// '0' (00000) + 000
+	// '0' (00000) + 100
+	// '0' (00000) + 110
+	// 'a' (00011) + 110
+	// 11111110 (incomplete prefix ending in 0)
+	var i: I64 = 0
+	for i < badPads.Len() {
+		match HuffmanDecode(badPads[i]) {
+			.Err(.InvalidHuffmanPadding) => {}
+			.Err(.InvalidHuffmanEos) => {}
+			.Ok(_) => t.Fail("malformed Huffman padding case " + i.ToString() + " must fail")
+			.Err(e) => t.Fail("unexpected error for bad padding case " + i.ToString() + ": " + e.Message())
+		}
+		i += 1
+	}
+
+	// 2. Padding strictly longer than 7 bits of 1s must fail with InvalidHuffmanPadding.
+	let overPads: List[List[U8]] = [
+		[0xFFu8], [0xFFu8, 0xFFu8], [0xFFu8, 0xFFu8, 0xFFu8], [0x07u8, 0xFFu8], [0x1Fu8, 0xFFu8],
+	]
+	// 8 ones
+	// 16 ones
+	// 24 ones
+	// '0' (00000) + 11 ones
+	// 'a' (00011) + 11 ones
+	i = 0
+	for i < overPads.Len() {
+		match HuffmanDecode(overPads[i]) {
+			.Err(.InvalidHuffmanPadding) => {}
+			.Ok(_) => t.Fail("overlong >7-bit Huffman padding case " + i.ToString() + " must fail")
+			.Err(e) => t.Fail("expected InvalidHuffmanPadding for case " + i.ToString() + ", got: " + e.Message())
+		}
+		i += 1
+	}
+
+	// 3. Explicit 30-bit EOS symbol (30 ones) anywhere in stream must fail with InvalidHuffmanEos.
+	let eosCases: List[List[U8]] = [
+		[0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8],
+		[0x07u8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8],
+	]
+	// '0' followed by 35 ones (contains 30-bit EOS)
+	i = 0
+	for i < eosCases.Len() {
+		match HuffmanDecode(eosCases[i]) {
+			.Err(.InvalidHuffmanEos) => {}
+			.Ok(_) => t.Fail("explicit EOS Huffman case " + i.ToString() + " must fail")
+			.Err(e) => t.Fail("expected InvalidHuffmanEos for case " + i.ToString() + ", got: " + e.Message())
+		}
+		i += 1
+	}
+
+	// 4. Valid 7-bit all-1s padding boundary ('a' = 5 bits + 'a' = 5 bits -> 10 bits -> 6 bits padding;
+	// 1-bit symbol remainder -> 7 bits padding: 'a'(5) + '0'(5) + '0'(5) + '0'(5) + '0'(5) = 25 bits -> 7 ones pad).
+	let enc25 = HuffmanEncodeString("a0000")
+	t.Equal(enc25.Len(), 4)
+	t.Equal(t.AssertOk(HuffmanDecodeToString(enc25)), "a0000")
+
+	// 5. Prefix integer decoding overflow & invalid arguments.
+	match DecodePrefixInt([0x00u8], -1, 5) {
+		.Err(.UnexpectedEof) => {}
+		_ => t.Fail("negative pos in DecodePrefixInt must fail with UnexpectedEof")
+	}
+	match DecodePrefixInt([0x00u8], 0, 0) {
+		.Err(.InvalidPrefix(_)) => {}
+		_ => t.Fail("prefixBits=0 must fail with InvalidPrefix")
+	}
+	match DecodePrefixInt([0x00u8], 0, 9) {
+		.Err(.InvalidPrefix(_)) => {}
+		_ => t.Fail("prefixBits=9 must fail with InvalidPrefix")
+	}
+	// Overlong zero-payload continuation bytes (10 continuation bytes of 0x80) must fail with IntegerOverflow.
+	let overlongZeros: List[U8] = [
+		0x1Fu8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8,
+		0x00u8,
+	]
+	match DecodePrefixInt(overlongZeros, 0, 5) {
+		.Err(.IntegerOverflow) => {}
+		_ => t.Fail("overlong continuation bytes must fail with IntegerOverflow")
+	}
+}
+
+@Test
+fun TestTortureHpackBombGuardsFailClosedBeforeOom(t: ^testing.Test) {
+	// 1. Classic HPACK dynamic-table amplification bomb (CVE-2016-1544):
+	// Insert one 4096-byte header into dynamic table (index 62), then repeat 1-byte `0xBE` 100,000 times
+	// (~409 MiB uncompressed expansion). Decoder MUST fail closed at maxHeaderListSize (64 KiB) BEFORE OOM.
+	var enc = HpackEncoder.WithMaxTableSize(4096)
+	enc.SetUseHuffman(false)
+	let sb = StringBuilder.New()
+	var i: I64 = 0
+	for i < 4058 {
+		sb.AppendByte(b'a')
+		i += 1
+	}
+	let bigVal = sb.Build()
+	// EntrySize("x-bomb", bigVal) == 6 + 4058 + 32 == 4096.
+	let seedBlock = enc.Encode([HpackHeader.New("x-bomb", bigVal)])
+
+	let bombBlock = List[U8].WithCapacity(seedBlock.Len() + 100000)
+	bombBlock.AppendSlice(seedBlock.AsSlice())
+	i = 0
+	for i < 100000 {
+		bombBlock.Push(0xBEu8) // Indexed header field 62 (0x80 | 62)
+		i += 1
+	}
+	var dec = HpackDecoder.WithMaxTableSize(4096)
+	t.Equal(dec.MaxHeaderListSize(), HPACK_DEFAULT_MAX_HEADER_LIST_SIZE)
+	match dec.Decode(bombBlock) {
+		.Err(.TableSizeExceedsLimit(got, limit)) => {
+			t.Equal(limit, HPACK_DEFAULT_MAX_HEADER_LIST_SIZE)
+			t.Assert(got > limit)
+		}
+		.Ok(hs) => t.Fail("HPACK dynamic-table bomb must fail closed, got " + hs.Len().ToString() + " headers")
+		.Err(e) => t.Fail("expected TableSizeExceedsLimit for HPACK bomb, got: " + e.Message())
+	}
+
+	// 2. Huge string length claim (2 GiB) in tiny 6-byte block fails closed BEFORE allocating.
+	let hugeRawClaim: List[U8] = [0x40u8, 0x7Fu8, 0xFFu8, 0xFFu8, 0xFFu8, 0x7Fu8]
+	var dec2 = HpackDecoder.New()
+	match dec2.Decode(hugeRawClaim) {
+		.Err(.UnexpectedEof) => {}
+		_ => t.Fail("huge raw string length claim must fail closed with UnexpectedEof")
+	}
+	let hugeHuffClaim: List[U8] = [0x40u8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0x7Fu8]
+	match dec2.Decode(hugeHuffClaim) {
+		.Err(.UnexpectedEof) => {}
+		_ => t.Fail("huge Huffman string length claim must fail closed with UnexpectedEof")
+	}
+
+	// 3. Single Huffman string bomb exceeding tight maxHeaderListSize fails closed without full decode.
+	let rawStrSb = StringBuilder.New()
+	i = 0
+	for i < 16384 {
+		rawStrSb.AppendByte(b'0') // 5-bit Huffman code -> 16384 bytes compresses to 10240 bytes (1.6x expansion)
+		i += 1
+	}
+	let huffBytes = HuffmanEncodeString(rawStrSb.Build())
+	let huffBlock: List[U8] = List[U8].WithCapacity(16 + huffBytes.Len())
+	huffBlock.Push(0x01u8) // Literal without indexing, name = :authority (index 1)
+	EncodePrefixInt(huffBlock, 7, 0x80u8, huffBytes.Len())
+	huffBlock.AppendSlice(huffBytes.AsSlice())
+	var decTight = HpackDecoder.New()
+	decTight.SetMaxHeaderListSize(512)
+	match decTight.Decode(huffBlock) {
+		.Err(.TableSizeExceedsLimit(_, _)) => {}
+		.Ok(_) => t.Fail("oversized Huffman string literal must fail closed against maxHeaderListSize")
+		.Err(e) => t.Fail("expected TableSizeExceedsLimit, got: " + e.Message())
+	}
+
+	// 4. Repeated dynamic table size update flood (> 2 updates at start of block) must fail closed.
+	let updateFlood: List[U8] = List[U8].WithCapacity(1024)
+	i = 0
+	for i < 1000 {
+		updateFlood.Push(0x20u8) // Dynamic table size update to 0
+		i += 1
+	}
+	updateFlood.Push(0x82u8)
+	var dec3 = HpackDecoder.New()
+	match dec3.Decode(updateFlood) {
+		.Err(.TableSizeUpdateNotAllowed) => {}
+		.Ok(_) => t.Fail("repeated dynamic table size update flood must fail closed")
+		.Err(e) => t.Fail("expected TableSizeUpdateNotAllowed, got: " + e.Message())
+	}
+
+	// 5. Index 0 and out-of-range dynamic index must fail closed with InvalidIndex.
+	match dec3.Decode([0x80u8]) {
+		.Err(.InvalidIndex(0)) => {}
+		_ => t.Fail("indexed header 0 must fail with InvalidIndex(0)")
+	}
+	match dec3.Decode([0xBEu8]) {
+		.Err(.InvalidIndex(62)) => {}
+		_ => t.Fail("dynamic index 62 on empty table must fail with InvalidIndex(62)")
+	}
+}
+
+// ============================================================================
+// RFC 9113 HTTP/2 Frame Validation & Header Injection Torture Tests
+// ============================================================================
+
+@Test
+fun TestTortureHttp2FrameValidationRfc9113(t: ^testing.Test) {
+	// DATA: streamId == 0 rejected; PADDED empty/overflow rejected.
+	match ExtractDataPayload(H2Frame.Data(0u32, [1u8], false)) {
+		.Err(.ProtocolError(_)) => {}
+		_ => t.Fail("DATA on stream 0 must fail with ProtocolError")
+	}
+	match ExtractDataPayload(H2Frame.New(.Data, H2_FLAG_PADDED, 1u32, [])) {
+		.Err(.ProtocolError(_)) => {}
+		_ => t.Fail("PADDED DATA with empty payload must fail")
+	}
+	match ExtractDataPayload(H2Frame.New(.Data, H2_FLAG_PADDED, 1u32, [4u8, 1u8, 2u8, 3u8])) {
+		.Err(.ProtocolError(_)) => {}
+		_ => t.Fail("PADDED DATA with padLen > remaining must fail")
+	}
+
+	// HEADERS: streamId == 0 rejected; PADDED/PRIORITY malformed rejected.
+	match ExtractHeaderBlockFragment(H2Frame.Headers(0u32, [0x82u8], false, true)) {
+		.Err(.ProtocolError(_)) => {}
+		_ => t.Fail("HEADERS on stream 0 must fail with ProtocolError")
+	}
+	match ExtractHeaderBlockFragment(H2Frame.New(.Headers, H2_FLAG_PADDED, 1u32, [])) {
+		.Err(.ProtocolError(_)) => {}
+		_ => t.Fail("PADDED HEADERS with empty payload must fail")
+	}
+	match ExtractHeaderBlockFragment(H2Frame.New(.Headers, H2_FLAG_PRIORITY, 1u32, [0u8, 0u8, 0u8, 1u8])) {
+		.Err(.FrameSizeError(_)) => {}
+		_ => t.Fail("PRIORITY HEADERS with <5 bytes must fail with FrameSizeError")
+	}
+	match ExtractHeaderBlockFragment(H2Frame.New(.Headers, H2_FLAG_PADDED | H2_FLAG_PRIORITY, 3u32, [5u8, 0u8, 0u8, 0u8, 1u8, 16u8, 0x82u8])) {
+		.Err(.ProtocolError(_)) => {}
+		_ => t.Fail("PADDED+PRIORITY HEADERS with padLen exceeding remaining payload must fail")
+	}
+
+	// PRIORITY: streamId == 0 rejected; length != 5 rejected; self-dependency rejected.
+	match ParsePriorityPayload(H2Frame.Priority(0u32, false, 1u32, 16u8)) {
+		.Err(.ProtocolError(_)) => {}
+		_ => t.Fail("PRIORITY on stream 0 must fail")
+	}
+	match ParsePriorityPayload(H2Frame.New(.Priority, 0u8, 1u32, [0u8, 0u8, 0u8, 0u8])) {
+		.Err(.FrameSizeError(_)) => {}
+		_ => t.Fail("PRIORITY length 4 must fail with FrameSizeError")
+	}
+	match ParsePriorityPayload(H2Frame.New(.Priority, 0u8, 1u32, [0u8, 0u8, 0u8, 0u8, 0u8, 0u8])) {
+		.Err(.FrameSizeError(_)) => {}
+		_ => t.Fail("PRIORITY length 6 must fail with FrameSizeError")
+	}
+	match ParsePriorityPayload(H2Frame.Priority(5u32, true, 5u32, 10u8)) {
+		.Err(.ProtocolError(_)) => {}
+		_ => t.Fail("PRIORITY self-dependency must fail")
+	}
+
+	// RST_STREAM: streamId == 0 rejected; length != 4 rejected.
+	match ParseRstStreamPayload(H2Frame.RstStream(0u32, .Cancel)) {
+		.Err(.ProtocolError(_)) => {}
+		_ => t.Fail("RST_STREAM on stream 0 must fail")
+	}
+	match ParseRstStreamPayload(H2Frame.New(.RstStream, 0u8, 1u32, [0u8, 0u8, 0u8])) {
+		.Err(.FrameSizeError(_)) => {}
+		_ => t.Fail("RST_STREAM length 3 must fail with FrameSizeError")
+	}
+	match ParseRstStreamPayload(H2Frame.New(.RstStream, 0u8, 1u32, [0u8, 0u8, 0u8, 0u8, 0u8])) {
+		.Err(.FrameSizeError(_)) => {}
+		_ => t.Fail("RST_STREAM length 5 must fail with FrameSizeError")
+	}
+
+	// SETTINGS: streamId != 0 rejected; ACK with payload rejected; len % 6 != 0 rejected; invalid values rejected.
+	match ParseSettingsPayload(H2Frame.New(.Settings, 0u8, 1u32, [])) {
+		.Err(.ProtocolError(_)) => {}
+		_ => t.Fail("SETTINGS on stream != 0 must fail")
+	}
+	match ParseSettingsPayload(H2Frame.New(.Settings, H2_FLAG_ACK, 0u32, [0u8, 1u8, 0u8, 0u8, 0u8, 0u8])) {
+		.Err(.FrameSizeError(_)) => {}
+		_ => t.Fail("SETTINGS ACK with non-empty payload must fail with FrameSizeError")
+	}
+	match ParseSettingsPayload(H2Frame.New(.Settings, 0u8, 0u32, [0u8, 1u8, 0u8, 0u8, 0u8])) {
+		.Err(.FrameSizeError(_)) => {}
+		_ => t.Fail("SETTINGS length 5 (% 6 != 0) must fail with FrameSizeError")
+	}
+	var st = H2Settings.Default()
+	match st.Apply([H2Setting.New(H2_SETTING_ENABLE_PUSH, 2u32)]) {
+		.Err(.ProtocolError(_)) => {}
+		_ => t.Fail("SETTINGS_ENABLE_PUSH=2 must fail")
+	}
+	match st.Apply([H2Setting.New(H2_SETTING_INITIAL_WINDOW_SIZE, 0x80000000u32)]) {
+		.Err(.FlowControlError(_)) => {}
+		_ => t.Fail("SETTINGS_INITIAL_WINDOW_SIZE > 2^31-1 must fail with FlowControlError")
+	}
+	match st.Apply([H2Setting.New(H2_SETTING_MAX_FRAME_SIZE, 16383u32)]) {
+		.Err(.ProtocolError(_)) => {}
+		_ => t.Fail("SETTINGS_MAX_FRAME_SIZE < 16384 must fail")
+	}
+	match st.Apply([H2Setting.New(H2_SETTING_MAX_FRAME_SIZE, 16777216u32)]) {
+		.Err(.ProtocolError(_)) => {}
+		_ => t.Fail("SETTINGS_MAX_FRAME_SIZE > 16777215 must fail")
+	}
+
+	// PING: streamId != 0 rejected; length != 8 rejected.
+	match ParsePingPayload(H2Frame.New(.Ping, 0u8, 1u32, [1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8])) {
+		.Err(.ProtocolError(_)) => {}
+		_ => t.Fail("PING on stream != 0 must fail")
+	}
+	match ParsePingPayload(H2Frame.New(.Ping, 0u8, 0u32, [1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8])) {
+		.Err(.FrameSizeError(_)) => {}
+		_ => t.Fail("PING length 7 must fail with FrameSizeError")
+	}
+	match ParsePingPayload(H2Frame.New(.Ping, 0u8, 0u32, [1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8])) {
+		.Err(.FrameSizeError(_)) => {}
+		_ => t.Fail("PING length 9 must fail with FrameSizeError")
+	}
+
+	// GOAWAY: streamId != 0 rejected; length < 8 rejected.
+	match ParseGoAwayPayload(H2Frame.New(.GoAway, 0u8, 1u32, [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8])) {
+		.Err(.ProtocolError(_)) => {}
+		_ => t.Fail("GOAWAY on stream != 0 must fail")
+	}
+	match ParseGoAwayPayload(H2Frame.New(.GoAway, 0u8, 0u32, [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8])) {
+		.Err(.FrameSizeError(_)) => {}
+		_ => t.Fail("GOAWAY length 7 must fail with FrameSizeError")
+	}
+
+	// WINDOW_UPDATE: length != 4 rejected; increment == 0 (including reserved MSB=1, lower 31 bits=0) rejected.
+	match ParseWindowUpdatePayload(H2Frame.New(.WindowUpdate, 0u8, 0u32, [0u8, 0u8, 1u8])) {
+		.Err(.FrameSizeError(_)) => {}
+		_ => t.Fail("WINDOW_UPDATE length 3 must fail with FrameSizeError")
+	}
+	match ParseWindowUpdatePayload(H2Frame.New(.WindowUpdate, 0u8, 1u32, [0u8, 0u8, 0u8, 1u8, 0u8])) {
+		.Err(.FrameSizeError(_)) => {}
+		_ => t.Fail("WINDOW_UPDATE length 5 must fail with FrameSizeError")
+	}
+	match ParseWindowUpdatePayload(H2Frame.New(.WindowUpdate, 0u8, 0u32, [0x80u8, 0u8, 0u8, 0u8])) {
+		.Err(.ProtocolError(_)) => {}
+		_ => t.Fail("WINDOW_UPDATE increment 0 (with reserved bit set) must fail with ProtocolError")
+	}
+
+	// CONTINUATION: streamId == 0 rejected; unexpected CONTINUATION rejected.
+	var hdrAsm = H2HeaderAssembler.New()
+	match hdrAsm.Feed(H2Frame.Continuation(0u32, [0x82u8], true)) {
+		.Err(.ProtocolError(_)) => {}
+		_ => t.Fail("CONTINUATION on stream 0 must fail with ProtocolError")
+	}
+	match hdrAsm.Feed(H2Frame.Continuation(1u32, [0x82u8], true)) {
+		.Err(.ProtocolError(_)) => {}
+		_ => t.Fail("orphan CONTINUATION without HEADERS must fail with ProtocolError")
+	}
+
+	// DecodeH2FrameAt: oversized frame rejected immediately BEFORE reading body.
+	let oversizedHdr: List[U8] = [ // 16385 bytes
+		0x00u8, 0x40u8, 0x01u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x01u8,
+	]
+	match DecodeH2FrameAt(oversizedHdr, 0, H2_DEFAULT_MAX_FRAME_SIZE) {
+		.Err(.FrameSizeError(_)) => {}
+		_ => t.Fail("frame length 16385 > 16384 must fail with FrameSizeError")
+	}
+	match EncodeH2FrameHeader(.Data, 0u8, 1u32, H2_MAX_ALLOWED_FRAME_SIZE + 1) {
+		.Err(.FrameSizeError(_)) => {}
+		_ => t.Fail("EncodeH2FrameHeader > 2^24-1 must fail with FrameSizeError")
+	}
+}
+
+@Test
+fun TestTortureHttp2HeaderCrlfAndConnectionHeaderGuards(t: ^testing.Test) {
+	// Header value CRLF / CR / LF / NUL / CTL injection must be rejected.
+	let badValues: List[String] = [
+		"ok\r\nx-injected: 1", "bad\rvalue", "bad\nvalue", "bad\0value", "bad\x01ctl", "bad\x7Fdel",
+	]
+	var i: I64 = 0
+	for i < badValues.Len() {
+		let hs: List[HpackHeader] = [
+			HpackHeader.New(":method", "POST"),
+			HpackHeader.New(":scheme", "http"),
+			HpackHeader.New(":path", "/test"),
+			HpackHeader.New("x-test", badValues[i]),
+		]
+		match ValidateH2Headers(hs, false, false) {
+			.Err(.ProtocolError(_)) => {}
+			_ => t.Fail("forbidden header value case " + i.ToString() + " must be rejected")
+		}
+		i += 1
+	}
+
+	// Header name injection (spaces, CRLF, colon, NUL) must be rejected.
+	let badNames: List[String] = ["x-bad\r\n", "x bad", "x-bad:colon", "x-bad\0name", ":"]
+	i = 0
+	for i < badNames.Len() {
+		let hs: List[HpackHeader] = [
+			HpackHeader.New(":method", "POST"),
+			HpackHeader.New(badNames[i], "v"),
+		]
+		match ValidateH2Headers(hs, false, false) {
+			.Err(.ProtocolError(_)) => {}
+			_ => t.Fail("forbidden header name case " + i.ToString() + " must be rejected")
+		}
+		i += 1
+	}
+
+	// RFC 9113 §8.2.2 connection-specific headers and non-trailers `te` must be rejected.
+	let forbiddenConn: List[String] = [
+		"connection", "keep-alive", "proxy-connection", "transfer-encoding", "upgrade",
+	]
+	i = 0
+	for i < forbiddenConn.Len() {
+		let hs: List[HpackHeader] = [
+			HpackHeader.New(":method", "POST"),
+			HpackHeader.New(forbiddenConn[i], "close"),
+		]
+		match ValidateH2Headers(hs, false, false) {
+			.Err(.ProtocolError(_)) => {}
+			_ => t.Fail("connection-specific header " + forbiddenConn[i] + " must be rejected")
+		}
+		i += 1
+	}
+	match ValidateH2Headers([HpackHeader.New(":method", "POST"), HpackHeader.New("te", "gzip")], false, false) {
+		.Err(.ProtocolError(_)) => {}
+		_ => t.Fail("te: gzip must be rejected in HTTP/2")
+	}
+	match ValidateH2Headers([HpackHeader.New(":method", "POST"), HpackHeader.New("te", "trailers")], false, false) {
+		.Ok(_) => {}
+		.Err(e) => t.Fail("te: trailers must be accepted: " + e.Message())
+	}
+
+	// Overflowing numeric grpc-status (e.g. 2^64 = 18446744073709551616) must NOT wrap to 0 (OK)!
+	let badH2Resp = H2Response.New(
+		200,
+		[HpackHeader.New("content-type", GRPC_CONTENT_TYPE)],
+		[],
+		[HpackHeader.New("grpc-status", "18446744073709551616")],
+	)
+	match ParseGrpcResponseFromH2(badH2Resp, GRPC_DEFAULT_MAX_MESSAGE_SIZE) {
+		.Err(ge) => t.Assert(ge.status == .Internal, "overflowing grpc-status must fail with Internal")
+		.Ok(_) => t.Fail("overflowing grpc-status must NEVER wrap to OK")
+	}
+}
+
+// ============================================================================
+// gRPC Framing, Oversized Fail-Closed, Percent-Encoding, & Deadline Torture
+// ============================================================================
+
+@Test
+fun TestTortureGrpcFramingOversizedBeforeAllocAndMetadata(t: ^testing.Test) {
+	// 1. Oversized gRPC frames MUST fail closed BEFORE allocating even on a 5-byte header!
+	let claim2GiB: List[U8] = [0x00u8, 0x80u8, 0x00u8, 0x00u8, 0x00u8]
+	match DecodeGrpcFrame(claim2GiB, GRPC_DEFAULT_MAX_MESSAGE_SIZE) {
+		.Err(ge) => t.Assert(ge.status == .ResourceExhausted, "2 GiB claim must fail with ResourceExhausted")
+		.Ok(_) => t.Fail("2 GiB gRPC frame claim must fail closed")
+	}
+	let claim4GiB: List[U8] = [0x00u8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8]
+	match DecodeGrpcFrame(claim4GiB, 1024) {
+		.Err(ge) => t.Assert(ge.status == .ResourceExhausted, "4 GiB-1 claim must fail with ResourceExhausted")
+		.Ok(_) => t.Fail("4 GiB-1 gRPC frame claim must fail closed")
+	}
+
+	// 2. Invalid compressed flag (!= 0 && != 1) must fail closed with Internal.
+	let badFlags: List[U8] = [2u8, 3u8, 0x7Fu8, 0x80u8, 0xFFu8]
+	var i: I64 = 0
+	for i < badFlags.Len() {
+		match DecodeGrpcFrame([badFlags[i], 0u8, 0u8, 0u8, 0u8], 1024) {
+			.Err(ge) => t.Assert(ge.status == .Internal)
+			.Ok(_) => t.Fail("invalid compressed flag must fail")
+		}
+		i += 1
+	}
+
+	// 3. Compressed flag == 1 in DecodeGrpcMessages returns Unimplemented.
+	let compFrame = EncodeGrpcFrame(true, StringToBytes("compressed-bytes"))
+	match DecodeGrpcMessages(compFrame, 1024) {
+		.Err(ge) => t.Assert(ge.status == .Unimplemented)
+		.Ok(_) => t.Fail("compressed gRPC message without codec must fail with Unimplemented")
+	}
+
+	// 4. Truncated 0..4 byte headers and truncated bodies fail with Internal.
+	let truncHeaders: List[List[U8]] = [
+		[], [0u8], [0u8, 0u8], [0u8, 0u8, 0u8], [0u8, 0u8, 0u8, 0u8],
+	]
+	i = 0
+	for i < truncHeaders.Len() {
+		match DecodeGrpcFrame(truncHeaders[i], 1024) {
+			.Err(ge) => t.Assert(ge.status == .Internal)
+			.Ok(_) => t.Fail("truncated gRPC header must fail")
+		}
+		i += 1
+	}
+	match DecodeGrpcFrame([0u8, 0u8, 0u8, 0u8, 0x05u8, 1u8, 2u8], 1024) {
+		.Err(ge) => t.Assert(ge.status == .Internal)
+		.Ok(_) => t.Fail("truncated gRPC body must fail")
+	}
+
+	// 5. Percent-encoding & decoding round-trip + edge cases (CRLF, NUL, %, UTF-8, malformed %).
+	let tricky = "err 100%:\r\nline2\t\0你好🚀 %20"
+	let encoded = PercentEncodeGrpcMessage(tricky)
+	t.Assert(!encoded.Contains("\r"))
+	t.Assert(!encoded.Contains("\n"))
+	t.Assert(!encoded.Contains("\0"))
+	t.Equal(PercentDecodeGrpcMessage(encoded), tricky)
+	// Malformed trailing/non-hex % sequences pass through permissively without panic.
+	t.Equal(PercentDecodeGrpcMessage("100%"), "100%")
+	t.Equal(PercentDecodeGrpcMessage("100%2"), "100%2")
+	t.Equal(PercentDecodeGrpcMessage("100%ZZok"), "100%ZZok")
+
+	// 6. Metadata validation: CRLF/NUL/invalid -bin base64 rejected; valid ASCII + -bin accepted.
+	var goodMd = Metadata.New()
+	goodMd.Set("x-req-id", "abc-123")
+	goodMd.SetBin("trace", [0x00u8, 0xFFu8, 0x42u8])
+	goodMd.AppendBin("empty", [])
+	t.AssertOk(ValidateGrpcMetadata(goodMd))
+	match goodMd.GetBin("empty-bin") {
+		.Some(b) => t.Equal(b.Len(), 0)
+		.None => t.Fail("empty -bin metadata should decode to empty list")
+	}
+
+	var badCrlfMd = Metadata.New()
+	badCrlfMd.Set("x-evil", "ok\r\ninjected: 1")
+	match ValidateGrpcMetadata(badCrlfMd) {
+		.Err(ge) => t.Assert(ge.status == .InvalidArgument)
+		.Ok(_) => t.Fail("CRLF metadata value must fail ValidateGrpcMetadata")
+	}
+	var badBinMd = Metadata.New()
+	badBinMd.Append("corrupt-bin", "!!!not-base64!!!")
+	match ValidateGrpcMetadata(badBinMd) {
+		.Err(ge) => t.Assert(ge.status == .InvalidArgument)
+		.Ok(_) => t.Fail("corrupt -bin base64 metadata must fail ValidateGrpcMetadata")
+	}
+
+	// 7. grpc-timeout parsing/formatting across all 6 units + I64 max non-overflow + expiration check.
+	let maxNs = t.AssertOk(ParseGrpcTimeoutNs("99999999H"))
+	t.Equal(maxNs, 0x7FFFFFFFFFFFFFFF)
+	// Must NOT overflow I64 when formatting I64 max!
+	let maxFmt = FormatGrpcTimeoutNs(maxNs)
+	t.Assert(maxFmt.EndsWith("H"), "expected H unit for I64 max, got " + maxFmt)
+	t.Equal(FormatGrpcTimeoutNs(0), "0n")
+	t.Equal(FormatGrpcTimeoutNs(-100), "0n")
+	t.Equal(FormatGrpcTimeoutNs(99999999), "99999999n")
+	t.Equal(FormatGrpcTimeoutNs(100000000), "100000u")
+	t.Equal(FormatGrpcTimeoutNs(100000000000), "100000m")
+	t.Equal(FormatGrpcTimeoutNs(100000000000000), "100000S")
+	t.Equal(FormatGrpcTimeoutNs(100000000000000000), "1666667M")
+
+	let badTimeouts: List[String] = ["", "5", "S", "-5S", "100000000S", "10s", "10d", "1aS"]
+	i = 0
+	for i < badTimeouts.Len() {
+		match ParseGrpcTimeoutNs(badTimeouts[i]) {
+			.Err(ge) => t.Assert(ge.status == .InvalidArgument)
+			.Ok(_) => t.Fail("invalid grpc-timeout " + badTimeouts[i] + " must fail")
+		}
+		i += 1
+	}
+
+	// Zero timeout (`grpc-timeout: 0n` / `0m` / `0S`) on incoming gRPC request fails closed with DeadlineExceeded.
+	let expiredReq = H2Request.FromParts(
+		1u32,
+		[
+			HpackHeader.New(":method", "POST"),
+			HpackHeader.New(":scheme", "http"),
+			HpackHeader.New(":path", "/pkg.Svc/Call"),
+			HpackHeader.New("content-type", GRPC_CONTENT_TYPE),
+			HpackHeader.New("grpc-timeout", "0n"),
+		],
+		EncodeGrpcMessage([]),
+		[],
+	)
+	match ParseGrpcRequestFromH2(expiredReq, GRPC_DEFAULT_MAX_MESSAGE_SIZE) {
+		.Err(ge) => t.Assert(ge.status == .DeadlineExceeded, "0n timeout must fail with DeadlineExceeded")
+		.Ok(_) => t.Fail("0n timeout must fail closed")
+	}
+}

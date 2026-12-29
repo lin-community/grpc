@@ -377,10 +377,11 @@ pub struct HpackDecoder {
 	table: DynamicTable
 	huffman: HuffmanCodec
 	protocolMaxTableSize: I64
+	maxHeaderListSize: I64 = HPACK_DEFAULT_MAX_HEADER_LIST_SIZE
 }
 
 def HpackDecoder {
-	/// Creates a new `HpackDecoder` with default 4096-byte dynamic table limit.
+	/// Creates a new `HpackDecoder` with default 4096-byte dynamic table limit and 64 KiB header list limit.
 	pub fun New() -> HpackDecoder {
 		HpackDecoder.WithMaxTableSize(HPACK_DEFAULT_MAX_TABLE_SIZE)
 	}
@@ -393,7 +394,19 @@ def HpackDecoder {
 			table: DynamicTable.New(clamped)
 			huffman: GetHuffmanCodec()
 			protocolMaxTableSize: clamped
+			maxHeaderListSize: HPACK_DEFAULT_MAX_HEADER_LIST_SIZE
 		}
+	}
+
+	/// Configures the maximum uncompressed header list size in octets (RFC 9113 §6.5.2,
+	/// summing `name.Len() + value.Len() + 32` per header). Pass `0` to disable the limit.
+	pub fun SetMaxHeaderListSize(var self, limit: I64) {
+		self.maxHeaderListSize = if limit >= 0 { limit } else { 0 }
+	}
+
+	/// Returns the configured maximum uncompressed header list size in octets (`0` means unlimited).
+	pub fun MaxHeaderListSize(self) -> I64 {
+		self.maxHeaderListSize
 	}
 
 	/// Updates the protocol-level maximum allowed dynamic table size (RFC 7541 §6.3).
@@ -441,8 +454,8 @@ def HpackDecoder {
 		}
 	}
 
-	fun DecodeStringLiteral(self, data: List[U8], pos: I64) -> struct(String, I64) ! HpackError {
-		if pos >= data.Len() {
+	fun DecodeStringLiteral(self, data: List[U8], pos: I64, maxDecodedLen: I64) -> struct(String, I64) ! HpackError {
+		if pos < 0 || pos >= data.Len() {
 			return .Err(.UnexpectedEof)
 		}
 		let isHuffman = (data[pos] & 0x80u8) != 0u8
@@ -454,18 +467,25 @@ def HpackDecoder {
 		}
 		let end = start + strLen
 		if isHuffman {
-			let decoded = try self.huffman.DecodeRange(data, start, end)
+			let decoded = try self.huffman.DecodeRangeLimited(data, start, end, maxDecodedLen)
 			return .Ok(.(BytesToString(decoded), end))
+		}
+		if maxDecodedLen >= 0 && strLen > maxDecodedLen {
+			return .Err(.TableSizeExceedsLimit(strLen, maxDecodedLen))
 		}
 		.Ok(.(BytesRangeToString(data, start, end), end))
 	}
 
-	/// Decodes a complete HPACK header block into its ordered list of `HpackHeader`s.
+	/// Decodes a complete HPACK header block into its ordered list of `HpackHeader`s,
+	/// enforcing `maxHeaderListSize` and RFC 7541 §4.2 dynamic table size update bounds before allocating.
 
 	pub fun Decode(var self, block: List[U8]) -> List[HpackHeader] ! HpackError {
 		let out: List[HpackHeader] = List[HpackHeader].WithCapacity(8)
+		let listLimit = self.maxHeaderListSize
+		var decodedListSize: I64 = 0
 		var pos: I64 = 0
 		var allowTableSizeUpdate = true
+		var tableSizeUpdates: I64 = 0
 		for pos < block.Len() {
 			let first = block[pos]
 			if (first & 0x80u8) != 0u8 {
@@ -473,32 +493,55 @@ def HpackDecoder {
 				allowTableSizeUpdate = false
 				let idxRes = try DecodePrefixInt(block, pos, 7)
 				let h = try self.GetIndexed(idxRes.0)
+				let entrySize = h.EntrySize()
+				if listLimit > 0 && entrySize > listLimit - decodedListSize {
+					return .Err(.TableSizeExceedsLimit(decodedListSize + entrySize, listLimit))
+				}
+				decodedListSize += entrySize
 				out.Push(h)
 				pos = idxRes.1
 			} else if (first & 0xC0u8) == 0x40u8 {
 				// §6.2.1 Literal Header Field with Incremental Indexing (01xxxxxx)
 				allowTableSizeUpdate = false
+				if listLimit > 0 && HPACK_ENTRY_OVERHEAD > listLimit - decodedListSize {
+					return .Err(.TableSizeExceedsLimit(decodedListSize + HPACK_ENTRY_OVERHEAD, listLimit))
+				}
+				let nameBudget = if listLimit > 0 {
+					listLimit - decodedListSize - HPACK_ENTRY_OVERHEAD
+				} else {
+					-1
+				}
 				let idxRes = try DecodePrefixInt(block, pos, 6)
 				var cur = idxRes.1
 				let name = if idxRes.0 == 0 {
-					let ns = try self.DecodeStringLiteral(block, cur)
+					let ns = try self.DecodeStringLiteral(block, cur, nameBudget)
 					cur = ns.1
 					ns.0
 				} else {
 					let existing = try self.GetIndexed(idxRes.0)
+					if listLimit > 0 && existing.name.Len() > nameBudget {
+						return .Err(.TableSizeExceedsLimit(decodedListSize + HPACK_ENTRY_OVERHEAD + existing.name.Len(), listLimit))
+					}
 					existing.name
 				}
-				let vs = try self.DecodeStringLiteral(block, cur)
+				let valBudget = if listLimit > 0 {
+					nameBudget - name.Len()
+				} else {
+					-1
+				}
+				let vs = try self.DecodeStringLiteral(block, cur, valBudget)
 				cur = vs.1
 				let header = HpackHeader.New(name, vs.0)
+				decodedListSize += header.EntrySize()
 				self.table.Insert(header)
 				out.Push(header)
 				pos = cur
 			} else if (first & 0xE0u8) == 0x20u8 {
 				// §6.3 Dynamic Table Size Update (001xxxxx)
-				if !allowTableSizeUpdate {
+				if !allowTableSizeUpdate || tableSizeUpdates >= HPACK_MAX_TABLE_SIZE_UPDATES {
 					return .Err(.TableSizeUpdateNotAllowed)
 				}
+				tableSizeUpdates += 1
 				let sizeRes = try DecodePrefixInt(block, pos, 5)
 				let newSize = sizeRes.0
 				if newSize > self.protocolMaxTableSize {
@@ -509,19 +552,37 @@ def HpackDecoder {
 			} else {
 				// §6.2.2 Without Indexing (0000xxxx) or §6.2.3 Never Indexed (0001xxxx)
 				allowTableSizeUpdate = false
+				if listLimit > 0 && HPACK_ENTRY_OVERHEAD > listLimit - decodedListSize {
+					return .Err(.TableSizeExceedsLimit(decodedListSize + HPACK_ENTRY_OVERHEAD, listLimit))
+				}
+				let nameBudget = if listLimit > 0 {
+					listLimit - decodedListSize - HPACK_ENTRY_OVERHEAD
+				} else {
+					-1
+				}
 				let idxRes = try DecodePrefixInt(block, pos, 4)
 				var cur = idxRes.1
 				let name = if idxRes.0 == 0 {
-					let ns = try self.DecodeStringLiteral(block, cur)
+					let ns = try self.DecodeStringLiteral(block, cur, nameBudget)
 					cur = ns.1
 					ns.0
 				} else {
 					let existing = try self.GetIndexed(idxRes.0)
+					if listLimit > 0 && existing.name.Len() > nameBudget {
+						return .Err(.TableSizeExceedsLimit(decodedListSize + HPACK_ENTRY_OVERHEAD + existing.name.Len(), listLimit))
+					}
 					existing.name
 				}
-				let vs = try self.DecodeStringLiteral(block, cur)
+				let valBudget = if listLimit > 0 {
+					nameBudget - name.Len()
+				} else {
+					-1
+				}
+				let vs = try self.DecodeStringLiteral(block, cur, valBudget)
 				cur = vs.1
-				out.Push(HpackHeader.New(name, vs.0))
+				let header = HpackHeader.New(name, vs.0)
+				decodedListSize += header.EntrySize()
+				out.Push(header)
 				pos = cur
 			}
 		}

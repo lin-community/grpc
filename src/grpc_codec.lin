@@ -329,8 +329,11 @@ pub fun GrpcResponseToH2(resp: GrpcResponse) -> H2Response {
 /// initial/trailing metadata, and all 5-byte length-prefixed messages.
 pub fun ParseGrpcResponseFromH2(h2Resp: H2Response, maxMessageSize: I64) -> GrpcResponse ! GrpcError {
 	let respHeaders = Metadata.FromHpackHeaders(h2Resp.headers)
+	_ = try ValidateGrpcMetadata(respHeaders)
 	let respTrailers = if h2Resp.trailers.Len() > 0 {
-		Metadata.FromHpackHeaders(h2Resp.trailers)
+		let tr = Metadata.FromHpackHeaders(h2Resp.trailers)
+		_ = try ValidateGrpcMetadata(tr)
+		tr
 	} else {
 		// In Trailers-Only responses, custom trailers arrive in the initial HEADERS frame.
 		respHeaders
@@ -389,10 +392,14 @@ pub fun ParseGrpcRequestFromH2(h2Req: H2Request, maxMessageSize: I64) -> GrpcReq
 	var timeoutNs: I64 = 0
 	if let .Some(rawTimeout) = h2Req.GetHeader("grpc-timeout") {
 		timeoutNs = try ParseGrpcTimeoutNs(rawTimeout)
+		if timeoutNs <= 0 {
+			return .Err(GrpcError.New(.DeadlineExceeded, "gRPC request deadline already expired: " + rawTimeout))
+		}
 	}
 	let messages = try DecodeGrpcMessages(h2Req.body, maxMessageSize)
 	let firstPayload: List[U8] = if messages.Len() > 0 { messages[0] } else { [] }
 	let metadata = Metadata.FromHpackHeaders(h2Req.headers)
+	_ = try ValidateGrpcMetadata(metadata)
 	.Ok(GrpcRequest{
 		path: h2Req.path
 		payload: firstPayload

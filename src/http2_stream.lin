@@ -1,48 +1,86 @@
-/// Returns `true` when `s` contains an ASCII uppercase letter (`A`..`Z`).
-fun HasUppercaseAscii(s: String) -> Bool {
-	var i: I64 = 0
-	for i < s.Len() {
-		let b = s.ByteAt(i)
-		if b >= b'A' && b <= b'Z' {
-			return true
-		}
-		i += 1
+/// Returns `true` when `b` is a valid lowercase RFC 9110/9113 HTTP/2 field-name token byte.
+fun IsLowercaseTokenByte(b: U8) -> Bool {
+	if (b >= b'a' && b <= b'z') || (b >= b'0' && b <= b'9') {
+		return true
 	}
-	false
+	b == b'!' || b == b'#' || b == b'$' || b == b'%' || b == b'&' || b == b'\'' || b == b'*' ||
+		b == b'+' || b == b'-' || b == b'.' || b == b'^' || b == b'_' || b == b'`' || b == b'|' ||
+		b == b'~'
 }
 
-/// Validates a single HTTP/2 header field name: non-empty and lowercase-only per RFC 9113 §8.2.
+/// Validates a single HTTP/2 header field name per RFC 9113 §8.2.1:
+/// non-empty, lowercase HTTP token bytes only (except optional leading `:` for pseudo-headers).
 fun ValidateH2HeaderName(name: String) -> Unit ! H2Error {
 	if name.Len() == 0 {
 		return .Err(.ProtocolError("empty header field name"))
 	}
-	if HasUppercaseAscii(name) {
-		return .Err(.ProtocolError("header field name " + name + " contains uppercase characters (must be lowercase)"))
+	var start: I64 = 0
+	if name.ByteAt(0) == b':' {
+		if name.Len() == 1 {
+			return .Err(.ProtocolError("empty pseudo-header field name"))
+		}
+		start = 1
 	}
-	.Ok(.())
-}
-
-/// Validates that every HTTP/2 header field name is non-empty and lowercase-only (RFC 9113 §8.2).
-fun ValidateH2HeaderNames(headers: List[HpackHeader]) -> Unit ! H2Error {
-	var i: I64 = 0
-	for i < headers.Len() {
-		_ = try ValidateH2HeaderName(headers[i].name)
+	var i = start
+	for i < name.Len() {
+		let b = name.ByteAt(i)
+		if b >= b'A' && b <= b'Z' {
+			return .Err(.ProtocolError("header field name " + name + " contains uppercase characters (must be lowercase)"))
+		}
+		if !IsLowercaseTokenByte(b) {
+			return .Err(.ProtocolError("header field name " + name + " contains invalid byte " + (b as I64).ToString()))
+		}
 		i += 1
 	}
 	.Ok(.())
 }
 
-/// Validates HTTP/2 header field names and pseudo-header rules (RFC 9113 §8.2, §8.3): field names
-/// must be non-empty lowercase, pseudo-headers must precede regular headers, no pseudo-header name
-/// may repeat, `isResponse` restricts the set to `:status`, and trailers must not contain any
-/// pseudo-header fields. Returns `.Err(.ProtocolError(_))` on malformed blocks.
+/// Validates a single HTTP/2 header field value per RFC 9113 §8.2.1:
+/// rejects NUL (`0x00`), CR (`0x0D`), LF (`0x0A`), other CTLs (`< 0x20` except HTAB `0x09`), and DEL (`0x7F`).
+fun ValidateH2HeaderValue(name: String, value: String) -> Unit ! H2Error {
+	var i: I64 = 0
+	for i < value.Len() {
+		let b = value.ByteAt(i)
+		if b == 0x00u8 || b == 0x0Au8 || b == 0x0Du8 || b == 0x7Fu8 || (b < 0x20u8 && b != 0x09u8) {
+			return .Err(.ProtocolError("header field " + name + " value contains forbidden control byte " + (b as I64).ToString()))
+		}
+		i += 1
+	}
+	.Ok(.())
+}
+
+/// Returns `true` when `name` is an HTTP/1.x connection-specific header forbidden by RFC 9113 §8.2.2.
+fun IsForbiddenH2ConnectionHeader(name: String) -> Bool {
+	name == "connection" || name == "keep-alive" || name == "proxy-connection" ||
+		name == "transfer-encoding" || name == "upgrade"
+}
+
+/// Validates that every HTTP/2 header field name and value conforms to RFC 9113 §8.2.1
+/// (non-empty lowercase token names; no CR, LF, NUL, or CTL bytes in values).
+fun ValidateH2HeaderNames(headers: List[HpackHeader]) -> Unit ! H2Error {
+	var i: I64 = 0
+	for i < headers.Len() {
+		_ = try ValidateH2HeaderName(headers[i].name)
+		_ = try ValidateH2HeaderValue(headers[i].name, headers[i].value)
+		i += 1
+	}
+	.Ok(.())
+}
+
+/// Validates HTTP/2 header field names, values, connection-specific restrictions, and pseudo-header
+/// rules (RFC 9113 §8.2, §8.3): field names must be non-empty lowercase tokens, values must not
+/// contain CR/LF/NUL/CTL bytes, connection-specific headers are rejected, pseudo-headers must
+/// precede regular headers, no pseudo-header name may repeat, `isResponse` restricts the set to
+/// `:status`, and trailers must not contain any pseudo-header fields.
 pub fun ValidateH2Headers(headers: List[HpackHeader], isResponse: Bool, isTrailers: Bool) -> Unit ! H2Error {
 	let seenPseudo: Map[String, Bool] = [:]
 	var sawRegular = false
 	var i: I64 = 0
 	for i < headers.Len() {
 		let name = headers[i].name
+		let value = headers[i].value
 		_ = try ValidateH2HeaderName(name)
+		_ = try ValidateH2HeaderValue(name, value)
 		if name.ByteAt(0) == b':' {
 			if isTrailers {
 				return .Err(.ProtocolError("pseudo-header field " + name + " is not allowed in trailers"))
@@ -63,11 +101,33 @@ pub fun ValidateH2Headers(headers: List[HpackHeader], isResponse: Bool, isTraile
 			}
 			seenPseudo.Set(name, true)
 		} else {
+			if IsForbiddenH2ConnectionHeader(name) {
+				return .Err(.ProtocolError("connection-specific header field " + name + " is forbidden in HTTP/2"))
+			}
+			if name == "te" && value != "trailers" {
+				return .Err(.ProtocolError(#"HTTP/2 te header field value must be "trailers""#))
+			}
 			sawRegular = true
 		}
 		i += 1
 	}
 	.Ok(.())
+}
+
+/// Allocates the next odd 31-bit HTTP/2 client stream ID (`1, 3, 5, ..., 2^31 - 1`) from
+/// `nextStreamId` and advances it. Once the 31-bit space is exhausted, returns
+/// `.Err(.ProtocolError(...))` instead of wrapping to an invalid or reused stream ID.
+pub fun AllocateClientStreamId(var nextStreamId: U32) -> U32 ! H2Error {
+	let sid = nextStreamId
+	if sid == 0u32 || sid > H2_MAX_STREAM_ID || (sid & 1u32) == 0u32 {
+		return .Err(.ProtocolError("client stream ID space exhausted"))
+	}
+	if sid == H2_MAX_STREAM_ID {
+		nextStreamId = H2_MAX_STREAM_ID + 2u32
+	} else {
+		nextStreamId = sid + 2u32
+	}
+	.Ok(sid)
 }
 
 /// Partitions `rawHeaders` into pseudo-header values (first occurrence wins) and regular headers.
@@ -145,7 +205,11 @@ fun ParseAsciiInt(s: String) -> ?I64 {
 		if b < b'0' || b > b'9' {
 			return .None
 		}
-		acc = acc * 10 + (b - b'0') as I64
+		let digit = (b - b'0') as I64
+		if acc > (0x7FFFFFFFFFFFFFFF - digit) / 10 {
+			return .None
+		}
+		acc = acc * 10 + digit
 		i += 1
 	}
 	.Some(acc)

@@ -507,14 +507,14 @@ def H2RawReader {
 	}
 
 	fun DecodeAssembledHeaders(var self, assembled: H2AssembledHeaderBlock) -> List[HpackHeader] ! H2Error {
-		if assembled.streamId > self.peerMaxStreamId {
-			self.peerMaxStreamId = assembled.streamId
+		let isTrailers = self.initialHeadersSeen.Has(assembled.streamId)
+		if isTrailers && !assembled.endStream {
+			return .Err(.ProtocolError("trailing HEADERS frame MUST set END_STREAM"))
 		}
 		let headers = match self.decoder.Decode(assembled.block) {
 			.Ok(hs) => hs
 			.Err(e) => return .Err(.CompressionError(e.Message()))
 		}
-		let isTrailers = self.initialHeadersSeen.Has(assembled.streamId)
 		_ = try ValidateH2Headers(headers, self.isClient, isTrailers)
 		self.initialHeadersSeen.Set(assembled.streamId, true)
 		.Ok(headers)
@@ -611,8 +611,20 @@ def H2RawSession {
 	fun HandleAssembledHeaders(self, var reader: H2RawReader, done: H2AssembledHeaderBlock) -> Unit ! H2Error {
 		let headers = try reader.DecodeAssembledHeaders(done)
 		let acceptWake = self.acceptWake
+		let prevPeerMax = reader.peerMaxStreamId
 		let closedRes: Bool ! H2Error = self.stateMu.With { st =>
 			let curState = (*st).GetStreamState(done.streamId)
+			if curState == .Idle {
+				if (*st).isClient {
+					return .Err(.ProtocolError("server cannot initiate stream with HEADERS"))
+				}
+				if (done.streamId & 1u32) == 0u32 {
+					return .Err(.ProtocolError("client-initiated stream ID must be odd"))
+				}
+				if done.streamId <= prevPeerMax {
+					return .Err(.ProtocolError("client-initiated stream ID must increase monotonically"))
+				}
+			}
 			let nextState = try curState.OnRecvHeaders(done.endStream)
 			(*st).flow.EnsureStream(done.streamId)
 			(*st).SetStreamState(done.streamId, nextState)
@@ -627,6 +639,9 @@ def H2RawSession {
 			.Ok(streamClosed)
 		}
 		let streamClosed = try closedRes
+		if done.streamId > reader.peerMaxStreamId {
+			reader.peerMaxStreamId = done.streamId
+		}
 		if streamClosed {
 			_ = reader.initialHeadersSeen.Delete(done.streamId)
 		}
@@ -687,8 +702,9 @@ def H2RawSession {
 						.Ok(.((*st).peerSettings.headerTableSize, (*st).peerSettings.maxFrameSize))
 					}
 					let vals = try updated
+					let encMaxTable = if vals.0 > 65536 { 65536 } else { vals.0 }
 					_ = try self.writeMu.With { w =>
-						(*w).encoder.SetMaxTableSize(vals.0)
+						(*w).encoder.SetMaxTableSize(encMaxTable)
 						(*w).peerMaxFrameSize = vals.1
 						(*w).SendFrame(H2Frame.SettingsAck())
 					}
@@ -703,6 +719,9 @@ def H2RawSession {
 			.WindowUpdate => {
 				let inc = try ParseWindowUpdatePayload(frame)
 				let wuRes: Unit ! H2Error = self.stateMu.With { st =>
+					if frame.streamId != 0u32 && (*st).GetStreamState(frame.streamId) == .Idle {
+						return .Err(.ProtocolError("WINDOW_UPDATE received on idle stream " + (frame.streamId as I64).ToString()))
+					}
 					_ = try (*st).flow.ApplySendWindowUpdate(frame.streamId, inc)
 					if frame.streamId == 0u32 {
 						(*st).connWindowUpdatesRecv += 1
@@ -717,10 +736,14 @@ def H2RawSession {
 			}
 			.RstStream => {
 				let code = try ParseRstStreamPayload(frame)
-				let cInc: I64 = self.stateMu.With { st =>
+				let cIncRes: I64 ! H2Error = self.stateMu.With { st =>
+					if (*st).GetStreamState(frame.streamId) == .Idle {
+						return .Err(.ProtocolError("RST_STREAM received on idle stream " + (frame.streamId as I64).ToString()))
+					}
 					(*st).SetStreamState(frame.streamId, .Closed)
-					(*st).HandleRstStreamEvent(frame.streamId, code)
+					.Ok((*st).HandleRstStreamEvent(frame.streamId, code))
 				}
+				let cInc = try cIncRes
 				_ = reader.initialHeadersSeen.Delete(frame.streamId)
 				self.SendPendingWindowUpdates(frame.streamId, cInc, 0)
 			}

@@ -298,6 +298,9 @@ def H2HeaderAssembler {
 				.Ok(.None)
 			}
 			.Continuation => {
+				if frame.streamId == 0u32 {
+					return .Err(.ProtocolError("CONTINUATION frame MUST NOT use stream 0"))
+				}
 				if !self.inProgress {
 					return .Err(.ProtocolError("unexpected CONTINUATION frame without preceding HEADERS"))
 				}
@@ -491,8 +494,8 @@ def H2FlowControl {
 	/// Applies an incoming `WINDOW_UPDATE` increment for connection (`streamId == 0`) or a stream.
 
 	pub fun ApplySendWindowUpdate(var self, streamId: U32, increment: I64) -> Unit ! H2Error {
-		if increment <= 0 {
-			return .Err(.ProtocolError("WINDOW_UPDATE increment must be > 0"))
+		if increment <= 0 || increment > H2_MAX_WINDOW_SIZE {
+			return .Err(.ProtocolError("WINDOW_UPDATE increment must be in 1..2^31-1"))
 		}
 		if streamId == 0u32 {
 			if self.connSendWindow > H2_MAX_WINDOW_SIZE - increment {

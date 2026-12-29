@@ -11,6 +11,12 @@ pub const HPACK_ENTRY_OVERHEAD: I64 = 32
 /// Number of entries in the RFC 7541 Appendix A static table.
 pub const HPACK_STATIC_TABLE_LEN: I64 = 61
 
+/// Default maximum decoded header list size in octets (RFC 9113 §6.5.2 `SETTINGS_MAX_HEADER_LIST_SIZE`).
+pub const HPACK_DEFAULT_MAX_HEADER_LIST_SIZE: I64 = 65536
+
+/// Maximum consecutive dynamic table size updates allowed at the start of an HPACK header block (RFC 7541 §4.2).
+const HPACK_MAX_TABLE_SIZE_UPDATES: I64 = 2
+
 /// Indexing strategy when encoding an HPACK header field.
 pub enum HpackIndexing {
 	Incremental
@@ -60,8 +66,7 @@ def HpackError {
 			.InvalidHuffmanPadding => "hpack: invalid Huffman padding"
 			.InvalidHuffmanEos => "hpack: unexpected EOS symbol in Huffman stream"
 			.TableSizeUpdateNotAllowed => "hpack: dynamic table size update only allowed at start of header block"
-			.TableSizeExceedsLimit(got, limit) => "hpack: dynamic table size update " + got.ToString() + " exceeds limit " +
-				limit.ToString()
+			.TableSizeExceedsLimit(got, limit) => "hpack: size " + got.ToString() + " exceeds limit " + limit.ToString()
 		}
 	}
 }
@@ -475,7 +480,7 @@ pub fun DecodePrefixInt(data: List[U8], pos: I64, prefixBits: I64) -> struct(I64
 	if prefixBits < 1 || prefixBits > 8 {
 		return .Err(.InvalidPrefix(prefixBits))
 	}
-	if pos >= data.Len() {
+	if pos < 0 || pos >= data.Len() {
 		return .Err(.UnexpectedEof)
 	}
 	let maxPrefix: I64 = (1 << prefixBits) - 1
@@ -796,6 +801,10 @@ def HuffmanCodec {
 	}
 
 	fun DecodeRange(self, data: List[U8], start: I64, end: I64) -> List[U8] ! HpackError {
+		self.DecodeRangeLimited(data, start, end, -1)
+	}
+
+	fun DecodeRangeLimited(self, data: List[U8], start: I64, end: I64, maxDecodedLen: I64) -> List[U8] ! HpackError {
 		if start < 0 || end < start || end > data.Len() {
 			return .Err(.UnexpectedEof)
 		}
@@ -803,16 +812,33 @@ def HuffmanCodec {
 		if inLen == 0 {
 			return .Ok([])
 		}
+		// Longest RFC 7541 Huffman code is 30 bits (with at most 7 trailing padding bits),
+		// so fail closed BEFORE allocating when the minimum possible decoded length already exceeds the budget.
+		if maxDecodedLen >= 0 {
+			let minDecoded = if inLen * 8 > 7 {
+				(inLen * 8 - 7) / 30
+			} else {
+				0
+			}
+			if minDecoded > maxDecodedLen {
+				return .Err(.TableSizeExceedsLimit(minDecoded, maxDecodedLen))
+			}
+		}
 		// Shortest RFC 7541 Huffman code is 5 bits, so decoded output is strictly <= (8 * inLen) / 5 bytes.
 		let maxOut = inLen / 5 * 8 + inLen % 5 * 8 / 5
-		let out: List[U8] = List[U8].WithCapacity(maxOut)
+		let allocCap = if maxDecodedLen >= 0 && maxDecodedLen < maxOut {
+			maxDecodedLen
+		} else {
+			maxOut
+		}
+		let out: List[U8] = List[U8].WithCapacity(allocCap)
 		let root = self.root
 		let trie = self.trie
 		let trieLen = trie.Len()
-		var errCode: I64 = 0 // 0 = ok, 1 = InvalidHuffmanEos, 2 = InvalidHuffmanPadding
+		var errCode: I64 = 0 // 0 = ok, 1 = InvalidHuffmanEos, 2 = InvalidHuffmanPadding, 3 = SizeLimitExceeded
 		fixed (data, root, trie, out) {
 			// SAFETY: `0 <= start <= end <= data.Len()`, `root.Len() == 4096` (indexed by 12-bit `w`),
-			// `trie` indices come from validated table construction (`< trieLen`), and `outLen < maxOut`
+			// `trie` indices come from validated table construction (`< trieLen`), and `outLen < allocCap`
 			// is checked before every write to `op[outLen]`.
 			unsafe {
 				let dp = data.AsPtr()
@@ -850,8 +876,8 @@ def HuffmanCodec {
 							let w = (bitBuf >> 52u64) as I64
 							let ent = rp[w]
 							if (ent & HUFF_LEAF_BIT) != 0u32 {
-								if outLen >= maxOut {
-									errCode = 1
+								if outLen >= allocCap {
+									errCode = if maxDecodedLen >= 0 { 3 } else { 1 }
 									break
 								}
 								op[outLen] = (ent & 0xFFu32) as U8
@@ -899,8 +925,8 @@ def HuffmanCodec {
 						}
 						let nv = tp[nxt]
 						if (nv & HUFF_LEAF_BIT) != 0u32 {
-							if outLen >= maxOut {
-								errCode = 1
+							if outLen >= allocCap {
+								errCode = if maxDecodedLen >= 0 { 3 } else { 1 }
 								break
 							}
 							op[outLen] = (nv & 0xFFu32) as U8
@@ -934,6 +960,9 @@ def HuffmanCodec {
 		}
 		if errCode == 2 {
 			return .Err(.InvalidHuffmanPadding)
+		}
+		if errCode == 3 {
+			return .Err(.TableSizeExceedsLimit(maxDecodedLen + 1, maxDecodedLen))
 		}
 		.Ok(out)
 	}

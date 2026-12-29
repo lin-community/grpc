@@ -23,13 +23,15 @@ def H2Conn {
 	pub fun ClientHandshakeTransport(transport: Transport) -> H2Conn ! H2Error {
 		var local = H2Settings.Default()
 		local.enablePush = false
+		var dec = HpackDecoder.New()
+		dec.SetMaxHeaderListSize(local.maxHeaderListSize)
 		var conn = H2Conn{
 			stream: transport
 			isClient: true
 			localSettings: local
 			peerSettings: H2Settings.Default()
 			encoder: HpackEncoder.New()
-			decoder: HpackDecoder.New()
+			decoder: dec
 			assembler: H2HeaderAssembler.New()
 			flow: H2FlowControl.New()
 			streamStates: [:]
@@ -70,13 +72,15 @@ def H2Conn {
 	/// Performs a server-side HTTP/2 handshake over an established `Transport`.
 	pub fun ServerHandshakeTransport(transport: Transport) -> H2Conn ! H2Error {
 		let local = H2Settings.Default()
+		var dec = HpackDecoder.New()
+		dec.SetMaxHeaderListSize(local.maxHeaderListSize)
 		var conn = H2Conn{
 			stream: transport
 			isClient: false
 			localSettings: local
 			peerSettings: H2Settings.Default()
 			encoder: HpackEncoder.New()
-			decoder: HpackDecoder.New()
+			decoder: dec
 			assembler: H2HeaderAssembler.New()
 			flow: H2FlowControl.New()
 			streamStates: [:]
@@ -486,7 +490,12 @@ def H2Conn {
 					if self.peerSettings.initialWindowSize != prevInitWin {
 						_ = try self.flow.OnPeerInitialWindowSize(self.peerSettings.initialWindowSize)
 					}
-					self.encoder.SetMaxTableSize(self.peerSettings.headerTableSize)
+					let encMaxTable = if self.peerSettings.headerTableSize > 65536 {
+						65536
+					} else {
+						self.peerSettings.headerTableSize
+					}
+					self.encoder.SetMaxTableSize(encMaxTable)
 					_ = try self.SendFrame(H2Frame.SettingsAck())
 				}
 				.Ok(.None)
@@ -500,11 +509,17 @@ def H2Conn {
 			}
 			.WindowUpdate => {
 				let inc = try ParseWindowUpdatePayload(frame)
+				if frame.streamId != 0u32 && self.GetStreamState(frame.streamId) == .Idle {
+					return .Err(.ProtocolError("WINDOW_UPDATE received on idle stream " + (frame.streamId as I64).ToString()))
+				}
 				_ = try self.flow.ApplySendWindowUpdate(frame.streamId, inc)
 				.Ok(.None)
 			}
 			.RstStream => {
 				let code = try ParseRstStreamPayload(frame)
+				if self.GetStreamState(frame.streamId) == .Idle {
+					return .Err(.ProtocolError("RST_STREAM received on idle stream " + (frame.streamId as I64).ToString()))
+				}
 				self.SetStreamState(frame.streamId, .Closed)
 				.Ok(.Some(.RstStream(frame.streamId, code)))
 			}
@@ -528,6 +543,17 @@ def H2Conn {
 
 	fun FinalizeAssembledHeaders(var self, assembled: H2AssembledHeaderBlock) -> ?H2StreamEvent ! H2Error {
 		let curState = self.GetStreamState(assembled.streamId)
+		if curState == .Idle {
+			if self.isClient {
+				return .Err(.ProtocolError("server cannot initiate stream with HEADERS"))
+			}
+			if (assembled.streamId & 1u32) == 0u32 {
+				return .Err(.ProtocolError("client-initiated stream ID must be odd"))
+			}
+			if assembled.streamId <= self.peerMaxStreamId {
+				return .Err(.ProtocolError("client-initiated stream ID must increase monotonically"))
+			}
+		}
 		let nextState = try curState.OnRecvHeaders(assembled.endStream)
 		self.flow.EnsureStream(assembled.streamId)
 		if assembled.streamId > self.peerMaxStreamId {
@@ -540,6 +566,9 @@ def H2Conn {
 			}
 		}
 		let isTrailers = self.initialHeadersSeen.Has(assembled.streamId)
+		if isTrailers && !assembled.endStream {
+			return .Err(.ProtocolError("trailing HEADERS frame MUST set END_STREAM"))
+		}
 		_ = try ValidateH2Headers(headers, self.isClient, isTrailers)
 		self.initialHeadersSeen.Set(assembled.streamId, true)
 		self.SetStreamState(assembled.streamId, nextState)
@@ -596,22 +625,6 @@ def PartialH2Response {
 			done: false
 		}
 	}
-}
-
-/// Allocates the next odd 31-bit HTTP/2 client stream ID (`1, 3, 5, ..., 2^31 - 1`) from
-/// `nextStreamId` and advances it. Once the 31-bit space is exhausted, returns
-/// `.Err(.ProtocolError(...))` instead of wrapping to an invalid or reused stream ID.
-pub fun AllocateClientStreamId(var nextStreamId: U32) -> U32 ! H2Error {
-	let sid = nextStreamId
-	if sid == 0u32 || sid > H2_MAX_STREAM_ID || (sid & 1u32) == 0u32 {
-		return .Err(.ProtocolError("client stream ID space exhausted"))
-	}
-	if sid == H2_MAX_STREAM_ID {
-		nextStreamId = H2_MAX_STREAM_ID + 2u32
-	} else {
-		nextStreamId = sid + 2u32
-	}
-	.Ok(sid)
 }
 
 pub struct H2Client {

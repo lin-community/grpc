@@ -377,6 +377,35 @@ def Metadata {
 	}
 }
 
+/// Validates every entry in `md` against HTTP/2 & gRPC header/CRLF/control-character injection
+/// rules (valid lowercase token keys; no CR, LF, NUL, or CTL bytes in values; valid Base64 for `-bin`).
+pub fun ValidateGrpcMetadata(md: Metadata) -> Unit ! GrpcError {
+	let entries = md.Entries()
+	var i: I64 = 0
+	for i < entries.Len() {
+		let e = entries[i]
+		if e.key.Len() == 0 {
+			return .Err(GrpcError.InvalidArgument("metadata key must not be empty"))
+		}
+		if let .Err(he) = ValidateH2HeaderName(e.key) {
+			return .Err(GrpcError.InvalidArgument("invalid metadata key: " + he.Message()))
+		}
+		if e.key.ByteAt(0) == b':' {
+			return .Err(GrpcError.InvalidArgument("metadata key must not be a pseudo-header: " + e.key))
+		}
+		if let .Err(he) = ValidateH2HeaderValue(e.key, e.value) {
+			return .Err(GrpcError.InvalidArgument("invalid metadata value: " + he.Message()))
+		}
+		if EndsWithBin(e.key) {
+			if let .Err(_) = DecodeGrpcBase64(e.value) {
+				return .Err(GrpcError.InvalidArgument("invalid base64 encoding for binary metadata key " + e.key))
+			}
+		}
+		i += 1
+	}
+	.Ok(.())
+}
+
 // ============================================================================
 // GrpcError
 // ============================================================================
@@ -532,23 +561,24 @@ pub fun FormatGrpcTimeoutNs(nanos: I64) -> String {
 	if nanos <= MAX_TIMEOUT_DIGITS_VAL {
 		return nanos.ToString() + "n"
 	}
-	let micros = (nanos + NS_PER_MICRO - 1) / NS_PER_MICRO
+	// Use `(nanos - 1) / unit + 1` so rounding up never overflows `I64` even at `I64` max.
+	let micros = (nanos - 1) / NS_PER_MICRO + 1
 	if micros <= MAX_TIMEOUT_DIGITS_VAL {
 		return micros.ToString() + "u"
 	}
-	let millis = (nanos + NS_PER_MILLI - 1) / NS_PER_MILLI
+	let millis = (nanos - 1) / NS_PER_MILLI + 1
 	if millis <= MAX_TIMEOUT_DIGITS_VAL {
 		return millis.ToString() + "m"
 	}
-	let secs = (nanos + NS_PER_SEC - 1) / NS_PER_SEC
+	let secs = (nanos - 1) / NS_PER_SEC + 1
 	if secs <= MAX_TIMEOUT_DIGITS_VAL {
 		return secs.ToString() + "S"
 	}
-	let mins = (nanos + NS_PER_MIN - 1) / NS_PER_MIN
+	let mins = (nanos - 1) / NS_PER_MIN + 1
 	if mins <= MAX_TIMEOUT_DIGITS_VAL {
 		return mins.ToString() + "M"
 	}
-	let hours = (nanos + NS_PER_HOUR - 1) / NS_PER_HOUR
+	let hours = (nanos - 1) / NS_PER_HOUR + 1
 	let clamped = if hours > MAX_TIMEOUT_DIGITS_VAL {
 		MAX_TIMEOUT_DIGITS_VAL
 	} else {

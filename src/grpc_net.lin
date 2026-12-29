@@ -5,6 +5,7 @@
 
 @file:When(BuildTarget.HAS_NET)
 
+import std.time
 import tls
 
 pub alias GrpcHandler = (GrpcRequest) -> GrpcResponse
@@ -156,6 +157,7 @@ def GrpcClient {
 	}
 
 	fun UnaryCallFull(var self, path: String, reqBytes: List[U8], metadata: Metadata) -> GrpcResponse ! GrpcError {
+		_ = try ValidateGrpcMetadata(metadata)
 		let extraHdrs = BuildGrpcRequestExtraHeaders(metadata, self.defaultTimeoutNs)
 		let framedBody = EncodeGrpcMessage(reqBytes)
 		let h2Resp = match self.h2.Request("POST", path, extraHdrs, framedBody) {
@@ -199,6 +201,7 @@ def GrpcClient {
 		messages: List[List[U8]],
 		metadata: Metadata,
 	) -> GrpcResponse ! GrpcError {
+		_ = try ValidateGrpcMetadata(metadata)
 		let extraHdrs = BuildGrpcRequestExtraHeaders(metadata, self.defaultTimeoutNs)
 		let sid = match self.h2.OpenStream("POST", path, extraHdrs, false) {
 			.Ok(id) => id
@@ -241,6 +244,7 @@ def GrpcClient {
 		var i: I64 = 0
 		for i < reqs.Len() {
 			let r = reqs[i]
+			_ = try ValidateGrpcMetadata(r.metadata)
 			let tNs = if r.timeoutNs > 0 {
 				r.timeoutNs
 			} else {
@@ -310,6 +314,7 @@ fun CloneGrpcRoutes(routes: List[GrpcRoute]) -> List[GrpcRoute] {
 }
 
 fun DispatchGrpcH2Request(routes: List[GrpcRoute], maxMessageSize: I64, h2Req: H2Request) -> H2Response {
+	let start = time.Instant.Now()
 	let grpcReq = match ParseGrpcRequestFromH2(h2Req, maxMessageSize) {
 		.Ok(r) => r
 		.Err(ge) => {
@@ -321,6 +326,9 @@ fun DispatchGrpcH2Request(routes: List[GrpcRoute], maxMessageSize: I64, h2Req: H
 		if routes[i].path == grpcReq.path {
 			let handler = routes[i].handler
 			let resp = handler(grpcReq)
+			if grpcReq.timeoutNs > 0 && start.Elapsed().AsNanos() > grpcReq.timeoutNs {
+				return GrpcResponseToH2(GrpcResponse.Error(.DeadlineExceeded, "gRPC request deadline exceeded"))
+			}
 			return GrpcResponseToH2(resp)
 		}
 		i += 1
