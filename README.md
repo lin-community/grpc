@@ -1,6 +1,8 @@
 # grpc
 
-Pure-Lin **RFC 9113 HTTP/2**, **RFC 7541 HPACK** (with full 256-symbol canonical Huffman coding), and **gRPC over HTTP/2** (`h2c` prior-knowledge or **TLS 1.3 with ALPN `"h2"`**) client and server library. Only dependency: the pure-Lin `lin-community/tls` package (zero FFI, zero native code).
+English | [简体中文](README.zh-CN.md)
+
+Pure-Lin **RFC 9113 HTTP/2**, **RFC 7541 HPACK** (with full 256-symbol canonical Huffman coding), and **gRPC over HTTP/2** (`h2c` prior-knowledge or **TLS 1.3 with ALPN `"h2"`**) client and server library. Only dependency: the pure-Lin `lin-community/tls` (`>= 0.5.0`) package (zero FFI, zero native code).
 
 ## Features
 
@@ -28,8 +30,8 @@ Pure-Lin **RFC 9113 HTTP/2**, **RFC 7541 HPACK** (with full 256-symbol canonical
 
 ```toml
 [dependencies]
-"lin-community/grpc" = "0.1.5"
-lin = ">=0.20.0"
+"lin-community/grpc" = "0.2.3"
+lin = ">=0.22.0"
 ```
 
 The pure-Lin `lin-community/tls` dependency is resolved transitively by `lin fetch .`.
