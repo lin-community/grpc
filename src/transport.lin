@@ -226,6 +226,45 @@ def Transport {
 		}
 	}
 
+	/// Writes multiple byte slices in order using zero-copy vectored I/O (`writev`) on plain TCP
+	/// and sequential zero-concatenation writes on TLS/custom transports.
+	pub fun WriteVectored(var self, bufs: Slice[Slice[U8]]) -> Unit ! io.IoError {
+		if bufs.Len() == 0 {
+			return .Ok(.())
+		}
+		match *self {
+			.Plain(x) => {
+				var s = x
+				let res = s.WriteAllVectored(bufs)
+				*self = Transport.Plain(s)
+				res
+			}
+			_ => {
+				var i: I64 = 0
+				for i < bufs.Len() {
+					if bufs[i].Len() > 0 {
+						try self.WriteAll(bufs[i])
+					}
+					i += 1
+				}
+				.Ok(.())
+			}
+		}
+	}
+
+	/// Writes a header slice followed by a body slice via zero-copy vectored I/O (`writev`)
+	/// on plain TCP without concatenating the two buffers.
+	pub fun WritePair(var self, head: Slice[U8], body: Slice[U8]) -> Unit ! io.IoError {
+		if head.Len() == 0 {
+			return self.WriteAll(body)
+		}
+		if body.Len() == 0 {
+			return self.WriteAll(head)
+		}
+		let bufs: Array[Slice[U8], 2] = [head, body]
+		self.WriteVectored(bufs[0..2])
+	}
+
 	/// Writes all bytes of a `List[U8]` (zero-copy `io.WriteAll` on plain TCP, direct TLS/custom write).
 	pub fun WriteBytes(var self, data: List[U8]) -> Unit ! io.IoError {
 		if data.Len() == 0 {

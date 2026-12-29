@@ -749,3 +749,53 @@ fun BenchTransportPlainRoundTrip1KB(b: ^testing.Bench) {
 	listener.Close()
 	_ = serverTask.Join()
 }
+
+@Test
+fun TestTransportWritePairH2Data64KiB(t: ^testing.Test) {
+	let payloadLen: I64 = 65_536
+	let body = List[U8].WithCapacity(payloadLen)
+	var i: I64 = 0
+	for i < payloadLen {
+		body.Push((i * 31 + 17 & 0xFF) as U8)
+		i += 1
+	}
+	let hdr = t.AssertOk(EncodeH2FrameHeader(.Data, H2_FLAG_END_STREAM, 7u32, payloadLen))
+	let expected = t.AssertOk(EncodeH2Frame(H2Frame.Data(7u32, body, true)))
+
+	var listener = t.AssertOk(net.TcpListener.Listen(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0u16)))
+	let port = listener.Port() as I64
+	let rxTask = spawn {
+		var srv = match listener.Accept() {
+			.Ok(s) => s
+			.Err(_) => return List[U8].New()
+		}
+		defer {
+			srv.Close()
+		}
+		let got = List[U8].WithCapacity(expected.Len())
+		for got.Len() < expected.Len() {
+			let n = match srv.Read(got, expected.Len() - got.Len()) {
+				.Ok(v) => v
+				.Err(_) => 0
+			}
+			if n <= 0 {
+				break
+			}
+		}
+		got
+	}
+
+	let tr = t.AssertOk(ConnectTransport(TransportConfig{
+		host: "127.0.0.1"
+		port: port
+		readTimeoutMs: 5000
+		writeTimeoutMs: 5000
+	}))
+	t.AssertOk(tr.WritePair(hdr.AsSlice(), body.AsSlice()))
+	tr.Close()
+	listener.Close()
+
+	let received = rxTask.Join()
+	t.Equal(received.Len(), expected.Len(), "H2 vectored frame byte length mismatch")
+	AssertSlicesEq(t, received, expected, "H2 64KiB DATA vectored write")
+}

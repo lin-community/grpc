@@ -194,9 +194,30 @@ def H2Conn {
 		sess.AcceptRawStream()
 	}
 
+	/// Writes a frame as a zero-copy `(9-byte header, payload)` vectored write without concatenating.
+	pub fun SendFramePair(
+		var self,
+		frameType: H2FrameType,
+		flags: U8,
+		streamId: U32,
+		payload: Slice[U8],
+	) -> Unit ! H2Error {
+		if self.closed {
+			return .Err(.IoError("connection is closed"))
+		}
+		let hdr = try EncodeH2FrameHeader(frameType, flags, streamId, payload.Len())
+		match self.stream.WritePair(hdr.AsSlice(), payload) {
+			.Ok(_) => .Ok(.())
+			.Err(e) => .Err(.IoError(e.ToString()))
+		}
+	}
+
 	/// Encodes and writes a single raw `H2Frame` to the TCP stream.
 
 	pub fun SendFrame(var self, frame: H2Frame) -> Unit ! H2Error {
+		if frame.payload.Len() > 0 {
+			return self.SendFramePair(frame.frameType, frame.flags, frame.streamId, frame.payload.AsSlice())
+		}
 		if self.closed {
 			return .Err(.IoError("connection is closed"))
 		}
@@ -356,9 +377,13 @@ def H2Conn {
 				chunkLen = avail
 			}
 			let isLast = offset + chunkLen >= total
-			let slice = SliceListU8(data, offset, offset + chunkLen)
+			let flags: U8 = if endStream && isLast {
+				H2_FLAG_END_STREAM
+			} else {
+				0u8
+			}
 			_ = try self.flow.ConsumeSendWindow(streamId, chunkLen)
-			_ = try self.SendFrame(H2Frame.Data(streamId, slice, endStream && isLast))
+			_ = try self.SendFramePair(.Data, flags, streamId, data[offset..offset + chunkLen])
 			offset += chunkLen
 		}
 		self.SetStreamState(streamId, nextState)
