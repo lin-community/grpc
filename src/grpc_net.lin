@@ -7,7 +7,7 @@
 
 import tls
 
-pub type GrpcHandler = (GrpcRequest) -> GrpcResponse
+pub alias GrpcHandler = (GrpcRequest) -> GrpcResponse
 
 /// Defaulted gRPC client options (plaintext `h2c` unless `tlsEnabled` is set).
 pub struct GrpcClientOptions {

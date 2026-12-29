@@ -34,7 +34,7 @@ pub struct H2CustomTransport {
 pub enum Transport {
 	Plain(net.TcpStream)
 	Tls(tls.TlsStream)
-	StdTls(stdtls.Stream)
+	StdTls(stdtls.Stream[net.TcpStream])
 	Custom(H2CustomTransport)
 }
 
