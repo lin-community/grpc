@@ -2,7 +2,7 @@
 
 English | [简体中文](README.zh-CN.md)
 
-Pure-Lin **RFC 9113 HTTP/2**, **RFC 7541 HPACK** (with full 256-symbol canonical Huffman coding), and **gRPC over HTTP/2** (`h2c` prior-knowledge or **TLS 1.3 with ALPN `"h2"`**) client and server library. Only dependency: the pure-Lin `lin-community/tls` (`>= 0.5.0`) package (zero FFI, zero native code).
+Pure-Lin **RFC 9113 HTTP/2**, **RFC 7541 HPACK** (with 2-symbol 12-bit canonical Huffman coding), and **gRPC over HTTP/2** (`h2c` prior-knowledge or **TLS 1.3 with ALPN `"h2"`**) client and server library. Only dependency: the pure-Lin `lin-community/tls` (`>= 0.5.2`) package (zero FFI, zero native code).
 
 ## Features
 
@@ -30,11 +30,21 @@ Pure-Lin **RFC 9113 HTTP/2**, **RFC 7541 HPACK** (with full 256-symbol canonical
 
 ```toml
 [dependencies]
-"lin-community/grpc" = "0.2.3"
-lin = ">=0.22.0"
+"lin-community/grpc" = "0.2.6"
 ```
 
-The pure-Lin `lin-community/tls` dependency is resolved transitively by `lin fetch .`.
+The pure-Lin `lin-community/tls` (`>= 0.5.2`) dependency is resolved transitively by `lin fetch .`.
+
+## Benchmarks (Apple M6, `Lin 0.22.0-rc.1 --opt speed`)
+
+| Workload | Before (`0.2.5`) | After (`0.2.6`) | Improvement |
+|---|---:|---:|---|
+| Huffman 198B Encode | 939 kops/s (1,064 ns) | **1,164 kops/s (858 ns)** | **+24.0%** (`@NoGC` packed table + BE `WriteUnaligned`) |
+| Huffman 198B Decode | 443 kops/s (2,257 ns) | **637 kops/s (1,569 ns)** | **+43.8%** (`@NoGC` 12-bit 2-symbol root table, `169 MB/s` on 1.9 KiB) |
+| HPACK 10-hdrs Decode + RFC 9113 Validate (cold) | 98 kops/s (10.19 µs) | **164 kops/s (6.08 µs)** | **+67.6%** (reusable `huffScratch`, zero-alloc bitmask validator) |
+| gRPC Unary RPC (64B, `h2c` loopback) | 16,702 rpc/s (59.9 µs) | **19,023 rpc/s (52.6 µs)** | **+13.9%** (coalesced `writev(2)`, single-stream fast path, O(1) dispatch) |
+| gRPC Unary RPC (4 KiB, `h2c` loopback) | 14,395 rpc/s (69.5 µs) | **17,754 rpc/s (56.3 µs)** | **+23.3%** |
+| gRPC Multiplexed Batch (16 concurrent streams) | 28,994 rpc/s (34.5 µs/rpc) | **46,043 rpc/s (21.7 µs/rpc)** | **+58.8%** (single-`writev` HEADERS+DATA+trailers) |
 
 ## Quick Start
 

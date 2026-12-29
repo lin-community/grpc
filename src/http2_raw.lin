@@ -4,6 +4,7 @@
 
 @file:When(BuildTarget.HAS_NET)
 
+import core.atomic
 import std.io
 import std.net
 
@@ -227,14 +228,14 @@ def H2RawSessionState {
 			if self.isClient && !sb.seenPeerHeaders {
 				sb.seenPeerHeaders = true
 				let split = SplitPseudoHeaders(hdrs)
-				if split.0.Has(":status") {
-					sb.responseStatus = match ParseAsciiInt(split.0.GetOr(":status", "")) {
+				if split.hasStatus {
+					sb.responseStatus = match ParseAsciiInt(split.status) {
 						.Some(code) => code
 						.None => 0
 					}
-					sb.responseHeaders = split.1
+					sb.responseHeaders = split.regular
 				} else {
-					sb.trailers.AppendAll(split.1)
+					sb.trailers.AppendAll(split.regular)
 				}
 			} else {
 				sb.seenPeerHeaders = true
@@ -250,14 +251,7 @@ def H2RawSessionState {
 		}
 		// New peer-initiated stream (server accepting client request).
 		let split = SplitPseudoHeaders(hdrs)
-		var sb = H2RawStreamBuffer.New(
-			sid,
-			split.0.GetOr(":method", ""),
-			split.0.GetOr(":scheme", ""),
-			split.0.GetOr(":authority", ""),
-			split.0.GetOr(":path", ""),
-			split.1,
-		)
+		var sb = H2RawStreamBuffer.New(sid, split.method, split.scheme, split.authority, split.path, split.regular)
 		sb.seenPeerHeaders = true
 		sb.remoteEnded = endStream
 		self.streams.Set(sid, sb)
@@ -373,6 +367,7 @@ struct H2RawWriter {
 	peerMaxFrameSize: I64
 	nextClientStreamId: U32
 	closed: Bool
+	encodeBuf: List[U8] = []
 }
 
 def H2RawWriter {
@@ -394,14 +389,14 @@ def H2RawWriter {
 	}
 
 	fun SendFrame(var self, frame: H2Frame) -> Unit ! H2Error {
-		if frame.payload.Len() > 0 {
-			return self.SendFramePair(frame.frameType, frame.flags, frame.streamId, frame.payload.AsSlice())
-		}
 		if self.closed {
 			return .Err(.IoError("connection is closed"))
 		}
-		let wire = try EncodeH2Frame(frame)
-		match self.stream.WriteBytes(wire) {
+		if frame.payload.Len() > 0 {
+			return self.SendFramePair(frame.frameType, frame.flags, frame.streamId, frame.payload.AsSlice())
+		}
+		let hdr = try EncodeH2FrameHeader(frame.frameType, frame.flags, frame.streamId, 0)
+		match self.stream.WriteAll(hdr.AsSlice()) {
 			.Ok(_) => .Ok(.())
 			.Err(e) => .Err(.IoError(e.ToString()))
 		}
@@ -411,28 +406,39 @@ def H2RawWriter {
 		if self.closed {
 			return .Err(.IoError("connection is closed"))
 		}
-		let block = self.encoder.Encode(headers)
+		self.encodeBuf.Clear()
+		self.encoder.EncodeInto(self.encodeBuf, headers)
 		let maxFrag = if self.peerMaxFrameSize > 0 {
 			self.peerMaxFrameSize
 		} else {
 			H2_DEFAULT_MAX_FRAME_SIZE
 		}
-		if block.Len() <= maxFrag {
-			return self.SendFrame(H2Frame.Headers(streamId, block, endStream, true))
+		let blockLen = self.encodeBuf.Len()
+		let baseFlags: U8 = if endStream { H2_FLAG_END_STREAM } else { 0u8 }
+		if blockLen <= maxFrag {
+			let res = self.SendFramePair(.Headers, baseFlags | H2_FLAG_END_HEADERS, streamId, self.encodeBuf.AsSlice())
+			self.encodeBuf.Clear()
+			return res
 		}
-		let first = SliceListU8(block, 0, maxFrag)
-		_ = try self.SendFrame(H2Frame.Headers(streamId, first, endStream, false))
+		_ = try self.SendFramePair(.Headers, baseFlags, streamId, self.encodeBuf[0..maxFrag])
 		var offset = maxFrag
-		for offset < block.Len() {
-			let end = if offset + maxFrag < block.Len() {
+		for offset < blockLen {
+			let end = if offset + maxFrag < blockLen {
 				offset + maxFrag
 			} else {
-				block.Len()
+				blockLen
 			}
-			let isLast = end >= block.Len()
-			let frag = SliceListU8(block, offset, end)
-			_ = try self.SendFrame(H2Frame.Continuation(streamId, frag, isLast))
+			let cFlags: U8 = if end >= blockLen {
+				H2_FLAG_END_HEADERS
+			} else {
+				0u8
+			}
+			_ = try self.SendFramePair(.Continuation, cFlags, streamId, self.encodeBuf[offset..end])
 			offset = end
+		}
+		self.encodeBuf.Clear()
+		if self.encodeBuf.Cap() > 65536 {
+			self.encodeBuf = []
 		}
 		.Ok(.())
 	}
@@ -456,6 +462,7 @@ struct H2RawReader {
 	readPos: I64
 	initialHeadersSeen: Map[U32, Bool]
 	peerMaxStreamId: U32
+	readScratch: List[U8] = []
 }
 
 def H2RawReader {
@@ -468,17 +475,35 @@ def H2RawReader {
 		if pos >= total {
 			self.readBuf.Clear()
 			self.readPos = 0
+			if self.readBuf.Cap() > 262144 {
+				self.readBuf = []
+			}
+			if self.readScratch.Cap() > 262144 {
+				self.readScratch = []
+			}
 			return
 		}
 		if pos >= 65536 || pos * 2 >= total {
-			self.readBuf = SliceListU8(self.readBuf, pos, total)
+			let remaining = total - pos
+			self.readScratch.Clear()
+			self.readScratch.Reserve(remaining)
+			self.readScratch.AppendSlice(self.readBuf[pos..total])
+			let old = self.readBuf
+			self.readBuf = self.readScratch
+			self.readScratch = old
+			self.readScratch.Clear()
 			self.readPos = 0
 		}
 	}
 
 	fun EnsureReadBytes(var self, minBytes: I64) -> Unit ! H2Error {
 		for self.readBuf.Len() - self.readPos < minBytes {
-			match self.stream.ReadInto(self.readBuf, 16384) {
+			let need = minBytes - (self.readBuf.Len() - self.readPos)
+			var chunk = if need > 32768 { need } else { 32768 }
+			if chunk > 262144 {
+				chunk = 262144
+			}
+			match self.stream.ReadInto(self.readBuf, chunk) {
 				.Ok(got) => {
 					if got == 0 {
 						return .Err(.UnexpectedEof)
@@ -494,16 +519,32 @@ def H2RawReader {
 
 	fun ReadRawFrame(var self) -> H2Frame ! H2Error {
 		_ = try self.EnsureReadBytes(H2_FRAME_HEADER_LEN)
-		let payloadLen = ReadU24BE(self.readBuf, self.readPos)
+		let off = self.readPos
+		let payloadLen = ReadU24BE(self.readBuf, off)
 		if payloadLen > self.localMaxFrameSize {
 			return .Err(.FrameSizeError("peer frame payload " + payloadLen.ToString() + " exceeds local max " + self.localMaxFrameSize.ToString()))
 		}
 		let totalLen = H2_FRAME_HEADER_LEN + payloadLen
 		_ = try self.EnsureReadBytes(totalLen)
-		let decoded = try DecodeH2FrameAt(self.readBuf, self.readPos, self.localMaxFrameSize)
-		self.readPos = decoded.1
+		let frameOff = self.readPos
+		let frameType = H2FrameType.FromU8(self.readBuf[frameOff + 3])
+		let flags = self.readBuf[frameOff + 4]
+		let streamId = ReadU32BE(self.readBuf, frameOff + 5) & 0x7FFFFFFFu32
+		let payload: List[U8] = if payloadLen > 0 {
+			let p = List[U8].WithCapacity(payloadLen)
+			p.AppendSlice(self.readBuf[frameOff + H2_FRAME_HEADER_LEN..frameOff + totalLen])
+			p
+		} else {
+			[]
+		}
+		self.readPos = frameOff + totalLen
 		self.CompactReadBuf()
-		.Ok(decoded.0)
+		.Ok(H2Frame{
+			frameType: frameType
+			flags: flags
+			streamId: streamId
+			payload: payload
+		})
 	}
 
 	fun DecodeAssembledHeaders(var self, assembled: H2AssembledHeaderBlock) -> List[HpackHeader] ! H2Error {
@@ -543,6 +584,7 @@ pub struct H2RawSession {
 	acceptWake: Channel[Bool]
 	readerDone: Channel[Bool]
 	isTls: Bool
+	closedFlag: ?^atomic.Bool = .None
 }
 
 /// General-purpose bidirectional RFC 9113 HTTP/2 raw stream (no 5-byte `application/grpc` framing).
@@ -771,8 +813,7 @@ def H2RawSession {
 		}
 		var reader = initialReader
 		for {
-			let isClosed = self.stateMu.With(st => (*st).closed)
-			if isClosed {
+			if self.IsClosed() {
 				return
 			}
 			let frame = match reader.ReadRawFrame() {
@@ -844,6 +885,7 @@ def H2RawSession {
 			acceptWake: Channel[Bool].New(1)
 			readerDone: Channel[Bool].New(1)
 			isTls: conn.stream.IsTls()
+			closedFlag: .Some(box atomic.Bool.New(conn.closed))
 		}
 		if conn.closed {
 			_ = sess.readerDone.TrySend(true)
@@ -1031,16 +1073,23 @@ def H2RawSession {
 
 	/// Returns `true` if the underlying HTTP/2 connection is closed.
 	pub fun IsClosed(self) -> Bool {
-		self.stateMu.With { st => (*st).closed }
+		match self.closedFlag {
+			.Some(flag) => (*flag).Load()
+			.None => self.stateMu.With { st => (*st).closed }
+		}
 	}
 
 	/// Closes the underlying HTTP/2 connection and waits cleanly for the background reader to exit (idempotent).
 	pub fun Close(var self) {
+		let flagOpt = self.closedFlag
 		let firstClose = self.stateMu.With { st =>
 			if (*st).closed {
 				return false
 			}
 			(*st).closed = true
+			if let .Some(flag) = flagOpt {
+				(*flag).Store(true)
+			}
 			(*st).WakeAllReads()
 			(*st).WakeAllWrites()
 			true

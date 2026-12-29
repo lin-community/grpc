@@ -1,6 +1,8 @@
 //! Pure-Lin RFC 7541 HPACK header compression and decompression (including full canonical Huffman codec).
 
 import core.atomic
+import core.bits
+import core.mem
 
 /// Default maximum HPACK dynamic table size in octets (RFC 7541 / RFC 9113 `SETTINGS_HEADER_TABLE_SIZE`).
 pub const HPACK_DEFAULT_MAX_TABLE_SIZE: I64 = 4096
@@ -476,11 +478,12 @@ pub fun EncodePrefixInt(buf: List[U8], prefixBits: I64, firstByteMask: U8, value
 
 /// Decodes an RFC 7541 §5.1 `N`-bit prefix integer starting at `data[pos]`.
 /// Returns `(decodedValue, nextPosition)`.
-pub fun DecodePrefixInt(data: List[U8], pos: I64, prefixBits: I64) -> struct(I64, I64) ! HpackError {
+pub fun DecodePrefixIntSlice(data: Slice[U8], pos: I64, prefixBits: I64) -> struct(I64, I64) ! HpackError {
 	if prefixBits < 1 || prefixBits > 8 {
 		return .Err(.InvalidPrefix(prefixBits))
 	}
-	if pos < 0 || pos >= data.Len() {
+	let n = data.Len()
+	if pos < 0 || pos >= n {
 		return .Err(.UnexpectedEof)
 	}
 	let maxPrefix: I64 = (1 << prefixBits) - 1
@@ -492,7 +495,7 @@ pub fun DecodePrefixInt(data: List[U8], pos: I64, prefixBits: I64) -> struct(I64
 	var value = first
 	var shift: I64 = 0
 	for {
-		if cur >= data.Len() {
+		if cur >= n {
 			return .Err(.UnexpectedEof)
 		}
 		let b = data[cur] as I64
@@ -514,6 +517,12 @@ pub fun DecodePrefixInt(data: List[U8], pos: I64, prefixBits: I64) -> struct(I64
 		shift += 7
 	}
 	.Err(.IntegerOverflow)
+}
+
+/// Decodes an RFC 7541 §5.1 `N`-bit prefix integer starting at `data[pos]`.
+/// Returns `(decodedValue, nextPosition)`.
+pub fun DecodePrefixInt(data: List[U8], pos: I64, prefixBits: I64) -> struct(I64, I64) ! HpackError {
+	DecodePrefixIntSlice(data.AsSlice(), pos, prefixBits)
 }
 
 // ============================================================================
@@ -578,16 +587,18 @@ fun MakeHuffmanLens() -> List[I64] {
 	l
 }
 
-// Packed Huffman trie & 10-bit root lookup encodings:
-// - `root` (1024 entries):
-//   - bit 31 (`0x80000000`): leaf symbol -> `bits = (e >> 8) & 0xFF`, `sym = e & 0xFF`
-//   - bit 30 (`0x40000000`): internal continuation at depth 10 -> `node = e & 0xFFFF`
+// Packed Huffman trie & 12-bit 2-symbol root lookup encodings:
+// - `root` (4096 entries, 16 KB L1-resident):
+//   - bit 31 (`0x80000000`): 1-symbol leaf -> `bits = (e >> 8) & 0xF`, `sym0 = e & 0xFF`
+//   - bit 30 (`0x40000000`): 2-symbol leaf -> `bits = (e >> 16) & 0xF`, `sym0 = e & 0xFF`, `sym1 = (e >> 8) & 0xFF`
+//   - bit 29 (`0x20000000`): internal continuation at depth 12 -> `node = e & 0xFFFF`
 //   - `0`: invalid / EOS
 // - `trie` (<= 512 nodes):
 //   - bit 31 (`0x80000000`): leaf symbol -> `sym = e & 0xFF`
 //   - otherwise: `left = (e & 0xFFFF) - 1`, `right = ((e >> 16) & 0x7FFF) - 1` (`-1` = invalid/EOS)
 const HUFF_LEAF_BIT: U32 = 0x80000000u32
-const HUFF_CONT_BIT: U32 = 0x40000000u32
+const HUFF_PAIR_BIT: U32 = 0x40000000u32
+const HUFF_CONT_BIT: U32 = 0x20000000u32
 
 struct HuffmanBuildNode {
 	left: I64
@@ -595,25 +606,279 @@ struct HuffmanBuildNode {
 	sym: I64
 }
 
+@When(BuildTarget.ARCH == .X86_64 || BuildTarget.ARCH == .AArch64) {
+	@NoGC
+	@Inline
+	// SAFETY: Caller guarantees `p[0..4]` is valid and pinned.
+	unsafe fun ReadU32BEPtr(p: *U8) -> U64 {
+		unsafe {
+			bits.SwapBytes32(mem.ReadUnaligned[U32](p as *U32)) as U64
+		}
+	}
+
+	@NoGC
+	@Inline
+	// SAFETY: Caller guarantees `p[0..4]` is valid and pinned.
+	unsafe fun WriteU32BEPtr(p: *U8, v: U32) {
+		unsafe {
+			mem.WriteUnaligned[U32](p as *U32, bits.SwapBytes32(v))
+		}
+	}
+}
+
+@When(BuildTarget.ARCH != .X86_64 && BuildTarget.ARCH != .AArch64) {
+	@NoGC
+	@Inline
+	// SAFETY: Caller guarantees `p[0..4]` is valid and pinned.
+	unsafe fun ReadU32BEPtr(p: *U8) -> U64 {
+		unsafe {
+			((p[0] as U64) << 24u64) | ((p[1] as U64) << 16u64) | ((p[2] as U64) << 8u64) | (p[3] as U64)
+		}
+	}
+
+	@NoGC
+	@Inline
+	// SAFETY: Caller guarantees `p[0..4]` is valid and pinned.
+	unsafe fun WriteU32BEPtr(p: *U8, v: U32) {
+		unsafe {
+			p[0] = ((v >> 24u32) & 0xFFu32) as U8
+			p[1] = ((v >> 16u32) & 0xFFu32) as U8
+			p[2] = ((v >> 8u32) & 0xFFu32) as U8
+			p[3] = (v & 0xFFu32) as U8
+		}
+	}
+}
+
+@NoGC
+@Inline
+// SAFETY: Caller guarantees `sp[0..n]` is valid and `clp[0..256]` is valid (`(code << 8) | nbits`).
+unsafe fun HuffmanEncodedLenPtr(sp: *U8, clp: *U64, n: I64) -> I64 {
+	unsafe {
+		var totalBits: I64 = 0
+		var i: I64 = 0
+		for n - i >= 4 {
+			totalBits += ((clp[sp[i] as I64] & 0xFFu64) + (clp[sp[i + 1] as I64] & 0xFFu64) +
+				(clp[sp[i + 2] as I64] & 0xFFu64) + (clp[sp[i + 3] as I64] & 0xFFu64)) as I64
+			i += 4
+		}
+		for i < n {
+			totalBits += (clp[sp[i] as I64] & 0xFFu64) as I64
+			i += 1
+		}
+		(totalBits + 7) / 8
+	}
+}
+
+@NoGC
+@Inline
+// SAFETY: Caller guarantees `sp[0..n]`, `clp[0..256]`, and `op[0..encLen]` are valid.
+unsafe fun HuffmanEncodePtr(sp: *U8, clp: *U64, op: *U8, n: I64) -> I64 {
+	unsafe {
+		var acc: U64 = 0u64
+		var accBits: I64 = 0
+		var written: I64 = 0
+		var i: I64 = 0
+		for i < n {
+			let packed = clp[sp[i] as I64]
+			let nbits = (packed & 0xFFu64) as I64
+			let code = packed >> 8u64
+			acc = (acc << (nbits as U64)) | code
+			accBits += nbits
+			if accBits >= 32 {
+				accBits -= 32
+				let w32 = ((acc >> (accBits as U64)) & 0xFFFFFFFFu64) as U32
+				WriteU32BEPtr(op + written, w32)
+				written += 4
+			}
+			i += 1
+		}
+		for accBits >= 8 {
+			accBits -= 8
+			op[written] = ((acc >> (accBits as U64)) & 0xFFu64) as U8
+			written += 1
+		}
+		if accBits > 0 {
+			let padBits = 8 - accBits
+			let padMask = (1u64 << (padBits as U64)) - 1u64
+			op[written] = (((acc << (padBits as U64)) | padMask) & 0xFFu64) as U8
+			written += 1
+		}
+		written
+	}
+}
+
+@NoGC
+// SAFETY: Caller guarantees `dp[start..end]`, `rp[0..4096]`, `tp[0..trieLen]`, and `op[0..allocCap]` are valid and pinned.
+unsafe fun HuffmanDecodePtr(
+	dp: *U8,
+	rp: *U32,
+	tp: *U32,
+	trieLen: I64,
+	op: *U8,
+	allocCap: I64,
+	maxDecodedLen: I64,
+	start: I64,
+	end: I64,
+) -> struct(I64, I64) {
+	unsafe {
+		var pos = start
+		var outLen: I64 = 0
+		var errCode: I64 = 0
+		// Top-aligned 64-bit bit buffer: valid bits occupy `[63 .. 64 - bitCount)`.
+		var bitBuf: U64 = 0u64
+		var bitCount: I64 = 0
+		var nodeIdx: I64 = 0
+		var bitsSinceRoot: I64 = 0
+		var allOnesSinceRoot = true
+
+		for {
+			if bitCount <= 32 && end - pos >= 4 {
+				let w32 = ReadU32BEPtr(dp + pos)
+				bitBuf = bitBuf | (w32 << ((32 - bitCount) as U64))
+				bitCount += 32
+				pos += 4
+				if bitCount <= 32 && end - pos >= 4 {
+					let w32b = ReadU32BEPtr(dp + pos)
+					bitBuf = bitBuf | (w32b << ((32 - bitCount) as U64))
+					bitCount += 32
+					pos += 4
+				}
+			}
+			for bitCount <= 56 && pos < end {
+				bitBuf = bitBuf | ((dp[pos] as U64) << ((56 - bitCount) as U64))
+				bitCount += 8
+				pos += 1
+			}
+			if bitCount == 0 {
+				break
+			}
+			// Fast path: 12-bit 2-symbol root table resolves 2 symbols in 1 lookup when both fit in 12 bits,
+			// or 1 symbol (5..12 bits), refilling 32 bits inline without leaving the fast loop.
+			if nodeIdx == 0 && bitCount >= 12 {
+				for {
+					if bitCount < 12 {
+						if end - pos >= 4 {
+							let w32 = ReadU32BEPtr(dp + pos)
+							bitBuf = bitBuf | (w32 << ((32 - bitCount) as U64))
+							bitCount += 32
+							pos += 4
+						} else {
+							break
+						}
+					}
+					let w = (bitBuf >> 52u64) as I64
+					let ent = rp[w]
+					if (ent & HUFF_PAIR_BIT) != 0u32 {
+						if allocCap - outLen < 2 {
+							errCode = if maxDecodedLen >= 0 { 3 } else { 1 }
+							break
+						}
+						op[outLen] = (ent & 0xFFu32) as U8
+						op[outLen + 1] = ((ent >> 8u32) & 0xFFu32) as U8
+						outLen += 2
+						let nbits = ((ent >> 16u32) & 0xFu32) as I64
+						bitBuf = bitBuf << (nbits as U64)
+						bitCount -= nbits
+					} else if (ent & HUFF_LEAF_BIT) != 0u32 {
+						if outLen >= allocCap {
+							errCode = if maxDecodedLen >= 0 { 3 } else { 1 }
+							break
+						}
+						op[outLen] = (ent & 0xFFu32) as U8
+						outLen += 1
+						let nbits = ((ent >> 8u32) & 0xFu32) as I64
+						bitBuf = bitBuf << (nbits as U64)
+						bitCount -= nbits
+					} else if (ent & HUFF_CONT_BIT) != 0u32 {
+						nodeIdx = (ent & 0xFFFFu32) as I64
+						bitBuf = bitBuf << 12u64
+						bitCount -= 12
+						bitsSinceRoot = 12
+						allOnesSinceRoot = w == 4095
+						break
+					} else {
+						errCode = 1
+						break
+					}
+				}
+				if errCode != 0 {
+					break
+				}
+				if nodeIdx == 0 {
+					continue
+				}
+			}
+			// Continuation (>12-bit symbol) or end-of-stream tail (<12 bits remaining).
+			for bitCount > 0 {
+				let bit = bitBuf >> 63u64
+				bitBuf = bitBuf << 1u64
+				bitCount -= 1
+				bitsSinceRoot += 1
+				if bit == 0u64 {
+					allOnesSinceRoot = false
+				}
+				let tv = tp[nodeIdx]
+				let nxt = if bit == 0u64 {
+					(tv & 0xFFFFu32) as I64 - 1
+				} else {
+					((tv >> 16u32) & 0x7FFFu32) as I64 - 1
+				}
+				if nxt < 0 || nxt >= trieLen {
+					errCode = 1
+					break
+				}
+				let nv = tp[nxt]
+				if (nv & HUFF_LEAF_BIT) != 0u32 {
+					if outLen >= allocCap {
+						errCode = if maxDecodedLen >= 0 { 3 } else { 1 }
+						break
+					}
+					op[outLen] = (nv & 0xFFu32) as U8
+					outLen += 1
+					nodeIdx = 0
+					bitsSinceRoot = 0
+					allOnesSinceRoot = true
+					if bitCount >= 12 || pos < end {
+						break
+					}
+				} else {
+					nodeIdx = nxt
+				}
+			}
+			if errCode != 0 {
+				break
+			}
+		}
+		if errCode == 0 && nodeIdx != 0 {
+			if bitsSinceRoot > 7 || !allOnesSinceRoot {
+				errCode = 2
+			}
+		}
+		.(outLen, errCode)
+	}
+}
+
 struct HuffmanCodec {
-	codes: List[U32]
-	lens: List[I64]
+	codeLens: List[U64]
 	trie: List[U32]
 	root: List[U32]
+	staticTable: List[HpackHeader]
 }
 
 def HuffmanCodec {
 	fun New() -> HuffmanCodec {
 		let codes = MakeHuffmanCodes()
 		let lens = MakeHuffmanLens()
+		let codeLens: List[U64] = List[U64].WithCapacity(256)
 		let build: List[HuffmanBuildNode] = []
 		build.Push(HuffmanBuildNode{ left: -1; right: -1; sym: -1 })
 		var sym: I64 = 0
 		for sym < 256 {
 			let code = codes[sym] as U64
-			let bits = lens[sym]
+			let nbits = lens[sym]
+			codeLens.Push((code << 8u64) | (nbits as U64))
 			var nodeIdx: I64 = 0
-			var b = bits - 1
+			var b = nbits - 1
 			for b >= 0 {
 				let bit = (code >> (b as U64)) & 1u64
 				if bit == 0u64 {
@@ -657,14 +922,18 @@ def HuffmanCodec {
 			ti += 1
 		}
 
-		// Build 4096-entry 12-bit root lookup table (16 KB, L1-resident):
-		// symbols <= 12 bits resolve in a single lookup; > 12 bits transition directly to depth-12 node.
+		// Build 4096-entry 12-bit 2-symbol root lookup table (16 KB, L1-resident):
+		// - If 2 complete symbols fit inside the 12 bits, emit HUFF_PAIR_BIT | (totalBits << 16) | (sym1 << 8) | sym0.
+		// - Else if 1 complete symbol fits, emit HUFF_LEAF_BIT | (bits0 << 8) | sym0.
+		// - Else transition directly to depth-12 trie node (HUFF_CONT_BIT | node).
 		let root: List[U32] = List[U32].WithCapacity(4096)
 		var w: I64 = 0
 		for w < 4096 {
 			var node: I64 = 0
 			var depth: I64 = 0
 			var packed: U32 = 0u32
+			var firstSym: I64 = -1
+			var firstBits: I64 = 0
 			var b: I64 = 11
 			for b >= 0 {
 				let bit = (w >> b) & 1
@@ -675,15 +944,26 @@ def HuffmanCodec {
 				}
 				depth += 1
 				if node < 0 {
-					packed = 0u32
+					if firstSym >= 0 {
+						packed = HUFF_LEAF_BIT | ((firstBits as U32) << 8u32) | (firstSym as U32)
+					} else {
+						packed = 0u32
+					}
 					break
 				}
 				let s = build[node].sym
 				if s >= 0 {
-					packed = HUFF_LEAF_BIT | ((depth as U32) << 8u32) | (s as U32)
-					break
-				}
-				if depth == 12 {
+					if firstSym < 0 {
+						firstSym = s
+						firstBits = depth
+						packed = HUFF_LEAF_BIT | ((firstBits as U32) << 8u32) | (firstSym as U32)
+						// Try decoding a second symbol from the remaining bits of this 12-bit window.
+						node = 0
+					} else {
+						packed = HUFF_PAIR_BIT | ((depth as U32) << 16u32) | ((s as U32) << 8u32) | (firstSym as U32)
+						break
+					}
+				} else if depth == 12 && firstSym < 0 {
 					packed = HUFF_CONT_BIT | (node as U32)
 				}
 				b -= 1
@@ -691,35 +971,37 @@ def HuffmanCodec {
 			root.Push(packed)
 			w += 1
 		}
+
+		// Prebuild 1-based RFC 7541 Appendix A static table (index 0 unused, 1..=61 cached).
+		let staticTable: List[HpackHeader] = List[HpackHeader].WithCapacity(HPACK_STATIC_TABLE_LEN + 1)
+		staticTable.Push(HpackHeader.New("", ""))
+		var si: I64 = 1
+		for si <= HPACK_STATIC_TABLE_LEN {
+			staticTable.Push(HpackHeader.New(StaticTableName(si), StaticTableValue(si)))
+			si += 1
+		}
+
 		HuffmanCodec{
-			codes: codes
-			lens: lens
+			codeLens: codeLens
 			trie: trie
 			root: root
+			staticTable: staticTable
 		}
 	}
 
-	/// Returns the Huffman-encoded byte length of `src` using a single pinned pass.
+	/// Returns the Huffman-encoded byte length of `src` using a single `@NoGC` pinned pass.
 	fun EncodedSliceLen(self, src: Slice[U8]) -> I64 {
 		let n = src.Len()
 		if n == 0 {
 			return 0
 		}
-		let lens = self.lens
-		var totalBits: I64 = 0
-		fixed (src, lens) {
-			// SAFETY: `src` has length `n`; every `U8` byte value is in `0..255` and `lens.Len() == 256`.
+		let codeLens = self.codeLens
+		fixed (src, codeLens) {
+			// SAFETY: `src` has length `n`; every `U8` byte value is in `0..255` and `codeLens.Len() == 256`.
 			unsafe {
-				let sp = src.AsPtr()
-				let lp = lens.AsPtr()
-				var i: I64 = 0
-				for i < n {
-					totalBits += lp[sp[i] as I64]
-					i += 1
-				}
+				return HuffmanEncodedLenPtr(src.AsPtr(), codeLens.AsPtr(), n)
 			}
 		}
-		(totalBits + 7) / 8
 	}
 
 	/// Returns the Huffman-encoded byte length of `s` without allocating an intermediate byte list.
@@ -727,7 +1009,7 @@ def HuffmanCodec {
 		self.EncodedSliceLen(s.Bytes())
 	}
 
-	/// Appends Huffman-encoded bytes of `src` directly into `out` (single pinned pass, zero intermediate alloc).
+	/// Appends Huffman-encoded bytes of `src` directly into `out` (single `@NoGC` pinned pass, zero intermediate alloc).
 	fun EncodeSliceInto(self, out: List[U8], src: Slice[U8], encLen: I64) {
 		let n = src.Len()
 		if n == 0 || encLen <= 0 {
@@ -735,48 +1017,12 @@ def HuffmanCodec {
 		}
 		out.Reserve(encLen)
 		let startLen = out.Len()
-		let codes = self.codes
-		let lens = self.lens
-		var written: I64 = 0
-		fixed (src, codes, lens, out) {
+		let codeLens = self.codeLens
+		fixed (src, codeLens, out) {
 			// SAFETY: `out` has capacity >= `startLen + encLen`; `encLen == (totalBits + 7) / 8`
-			// guarantees `written == encLen`, and every `U8` index is in `0..255` for `codes`/`lens`.
+			// guarantees `written == encLen`, and every `U8` index is in `0..255` for `codeLens`.
 			unsafe {
-				let sp = src.AsPtr()
-				let cp = codes.AsPtr()
-				let lp = lens.AsPtr()
-				let op = out.AsPtr() + startLen
-				var acc: U64 = 0u64
-				var accBits: I64 = 0
-				var i: I64 = 0
-				for i < n {
-					let idx = sp[i] as I64
-					let code = cp[idx] as U64
-					let nbits = lp[idx]
-					acc = (acc << (nbits as U64)) | code
-					accBits += nbits
-					if accBits >= 32 {
-						accBits -= 32
-						let w32 = (acc >> (accBits as U64)) & 0xFFFFFFFFu64
-						op[written] = ((w32 >> 24u64) & 0xFFu64) as U8
-						op[written + 1] = ((w32 >> 16u64) & 0xFFu64) as U8
-						op[written + 2] = ((w32 >> 8u64) & 0xFFu64) as U8
-						op[written + 3] = (w32 & 0xFFu64) as U8
-						written += 4
-					}
-					i += 1
-				}
-				for accBits >= 8 {
-					accBits -= 8
-					op[written] = ((acc >> (accBits as U64)) & 0xFFu64) as U8
-					written += 1
-				}
-				if accBits > 0 {
-					let padBits = 8 - accBits
-					let padMask = (1u64 << (padBits as U64)) - 1u64
-					op[written] = (((acc << (padBits as U64)) | padMask) & 0xFFu64) as U8
-					written += 1
-				}
+				let written = HuffmanEncodePtr(src.AsPtr(), codeLens.AsPtr(), out.AsPtr() + startLen, n)
 				out.SetLen(startLen + written)
 			}
 		}
@@ -804,13 +1050,10 @@ def HuffmanCodec {
 		self.DecodeRangeLimited(data, start, end, -1)
 	}
 
-	fun DecodeRangeLimited(self, data: List[U8], start: I64, end: I64, maxDecodedLen: I64) -> List[U8] ! HpackError {
-		if start < 0 || end < start || end > data.Len() {
-			return .Err(.UnexpectedEof)
-		}
-		let inLen = end - start
+	fun DecodeSliceInto(self, out: List[U8], data: Slice[U8], maxDecodedLen: I64) -> Unit ! HpackError {
+		let inLen = data.Len()
 		if inLen == 0 {
-			return .Ok([])
+			return .Ok(.())
 		}
 		// Longest RFC 7541 Huffman code is 30 bits (with at most 7 trailing padding bits),
 		// so fail closed BEFORE allocating when the minimum possible decoded length already exceeds the budget.
@@ -831,127 +1074,30 @@ def HuffmanCodec {
 		} else {
 			maxOut
 		}
-		let out: List[U8] = List[U8].WithCapacity(allocCap)
+		let startLen = out.Len()
+		out.Reserve(allocCap)
 		let root = self.root
 		let trie = self.trie
 		let trieLen = trie.Len()
-		var errCode: I64 = 0 // 0 = ok, 1 = InvalidHuffmanEos, 2 = InvalidHuffmanPadding, 3 = SizeLimitExceeded
+		var errCode: I64 = 0
 		fixed (data, root, trie, out) {
-			// SAFETY: `0 <= start <= end <= data.Len()`, `root.Len() == 4096` (indexed by 12-bit `w`),
-			// `trie` indices come from validated table construction (`< trieLen`), and `outLen < allocCap`
-			// is checked before every write to `op[outLen]`.
+			// SAFETY: `data` has length `inLen`, `root.Len() == 4096`, `trie.Len() == trieLen`,
+			// and `out.Reserve(allocCap)` ensures `out.AsPtr() + startLen` has `allocCap` writable bytes.
 			unsafe {
-				let dp = data.AsPtr()
-				let rp = root.AsPtr()
-				let tp = trie.AsPtr()
-				let op = out.AsPtr()
-				var pos = start
-				var outLen: I64 = 0
-				// Top-aligned 64-bit bit buffer: valid bits occupy `[63 .. 64 - bitCount)`.
-				var bitBuf: U64 = 0u64
-				var bitCount: I64 = 0
-				var nodeIdx: I64 = 0
-				var bitsSinceRoot: I64 = 0
-				var allOnesSinceRoot = true
-
-				for {
-					for bitCount <= 32 && end - pos >= 4 {
-						let w32 = ((dp[pos] as U64) << 24u64) | ((dp[pos + 1] as U64) << 16u64) |
-							((dp[pos + 2] as U64) << 8u64) | (dp[pos + 3] as U64)
-						bitBuf = bitBuf | (w32 << ((32 - bitCount) as U64))
-						bitCount += 32
-						pos += 4
-					}
-					for bitCount <= 56 && pos < end {
-						bitBuf = bitBuf | ((dp[pos] as U64) << ((56 - bitCount) as U64))
-						bitCount += 8
-						pos += 1
-					}
-					if bitCount == 0 {
-						break
-					}
-					// Fast path: resolve 5..12-bit symbols in a single 12-bit root table lookup.
-					if nodeIdx == 0 && bitCount >= 12 {
-						for bitCount >= 12 {
-							let w = (bitBuf >> 52u64) as I64
-							let ent = rp[w]
-							if (ent & HUFF_LEAF_BIT) != 0u32 {
-								if outLen >= allocCap {
-									errCode = if maxDecodedLen >= 0 { 3 } else { 1 }
-									break
-								}
-								op[outLen] = (ent & 0xFFu32) as U8
-								outLen += 1
-								let nbits = ((ent >> 8u32) & 0xFFu32) as I64
-								bitBuf = bitBuf << (nbits as U64)
-								bitCount -= nbits
-							} else if (ent & HUFF_CONT_BIT) != 0u32 {
-								nodeIdx = (ent & 0xFFFFu32) as I64
-								bitBuf = bitBuf << 12u64
-								bitCount -= 12
-								bitsSinceRoot = 12
-								allOnesSinceRoot = w == 4095
-								break
-							} else {
-								errCode = 1
-								break
-							}
-						}
-						if errCode != 0 {
-							break
-						}
-						if nodeIdx == 0 {
-							continue
-						}
-					}
-					// Continuation (>12-bit symbol) or end-of-stream tail (<12 bits remaining).
-					for bitCount > 0 {
-						let bit = bitBuf >> 63u64
-						bitBuf = bitBuf << 1u64
-						bitCount -= 1
-						bitsSinceRoot += 1
-						if bit == 0u64 {
-							allOnesSinceRoot = false
-						}
-						let tv = tp[nodeIdx]
-						let nxt = if bit == 0u64 {
-							(tv & 0xFFFFu32) as I64 - 1
-						} else {
-							((tv >> 16u32) & 0x7FFFu32) as I64 - 1
-						}
-						if nxt < 0 || nxt >= trieLen {
-							errCode = 1
-							break
-						}
-						let nv = tp[nxt]
-						if (nv & HUFF_LEAF_BIT) != 0u32 {
-							if outLen >= allocCap {
-								errCode = if maxDecodedLen >= 0 { 3 } else { 1 }
-								break
-							}
-							op[outLen] = (nv & 0xFFu32) as U8
-							outLen += 1
-							nodeIdx = 0
-							bitsSinceRoot = 0
-							allOnesSinceRoot = true
-							if bitCount >= 12 || pos < end {
-								break
-							}
-						} else {
-							nodeIdx = nxt
-						}
-					}
-					if errCode != 0 {
-						break
-					}
-				}
-				if errCode == 0 && nodeIdx != 0 {
-					if bitsSinceRoot > 7 || !allOnesSinceRoot {
-						errCode = 2
-					}
-				}
+				let res = HuffmanDecodePtr(
+					data.AsPtr(),
+					root.AsPtr(),
+					trie.AsPtr(),
+					trieLen,
+					out.AsPtr() + startLen,
+					allocCap,
+					maxDecodedLen,
+					0,
+					inLen,
+				)
+				errCode = res.1
 				if errCode == 0 {
-					out.SetLen(outLen)
+					out.SetLen(startLen + res.0)
 				}
 			}
 		}
@@ -964,13 +1110,31 @@ def HuffmanCodec {
 		if errCode == 3 {
 			return .Err(.TableSizeExceedsLimit(maxDecodedLen + 1, maxDecodedLen))
 		}
+		.Ok(.())
+	}
+
+	fun DecodeRangeLimited(self, data: List[U8], start: I64, end: I64, maxDecodedLen: I64) -> List[U8] ! HpackError {
+		if start < 0 || end < start || end > data.Len() {
+			return .Err(.UnexpectedEof)
+		}
+		let inLen = end - start
+		if inLen == 0 {
+			return .Ok([])
+		}
+		let maxOut = inLen / 5 * 8 + inLen % 5 * 8 / 5
+		let allocCap = if maxDecodedLen >= 0 && maxDecodedLen < maxOut {
+			maxDecodedLen
+		} else {
+			maxOut
+		}
+		let out: List[U8] = List[U8].WithCapacity(allocCap)
+		try self.DecodeSliceInto(out, data.AsSlice()[start..end], maxDecodedLen)
 		.Ok(out)
 	}
 }
 
 // Thread-safe lazy singleton for Huffman codec tables/trie, initialized once on first use.
-// A lock-free atomic fast path guards a separate literal-initialized cache global; contended
-// callers build an independent codec rather than spinning on a cooperative lock.
-// SAFETY: lock-free CompareExchange guards one-time initialization of hpackHuffmanCache.
-unsafe var hpackHuffmanLock: atomic.Bool = atomic.Bool.New(false)
+// Lock-free atomic state (`0=uninit, 1=initing, 2=ready`) avoids atomic CAS writes on every call.
+// SAFETY: hpackHuffmanState == 2 guarantees immutable publication of hpackHuffmanCache.
+unsafe var hpackHuffmanState: atomic.I64 = atomic.I64.New(0)
 unsafe var hpackHuffmanCache: ?HuffmanCodec = .None

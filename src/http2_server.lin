@@ -118,11 +118,14 @@ def H2Client {
 		extraHeaders: List[HpackHeader],
 		body: List[U8],
 	) -> U32 ! H2Error {
-		let hasBody = body.Len() > 0
-		let sid = try self.OpenStream(method, path, extraHeaders, !hasBody)
-		if hasBody {
-			_ = try self.conn.SendData(sid, body, true)
-		}
+		let sid = try self.TryNextStreamId()
+		let allHeaders: List[HpackHeader] = List[HpackHeader].WithCapacity(4 + extraHeaders.Len())
+		allHeaders.Push(HpackHeader.New(":method", method))
+		allHeaders.Push(HpackHeader.New(":scheme", self.scheme))
+		allHeaders.Push(HpackHeader.New(":path", path))
+		allHeaders.Push(HpackHeader.New(":authority", self.authority))
+		allHeaders.AppendAll(extraHeaders)
+		_ = try self.conn.SendHeadersAndData(sid, allHeaders, body)
 		.Ok(sid)
 	}
 
@@ -192,6 +195,51 @@ def H2Client {
 		.Ok(out)
 	}
 
+	/// Fast path for a single unary request response without allocating tracking maps.
+	fun CollectSingleResponse(var self, sid: U32) -> H2Response ! H2Error {
+		var hasInitialHeaders = false
+		var headers: List[HpackHeader] = []
+		let body: List[U8] = []
+		let trailers: List[HpackHeader] = []
+		for {
+			let ev = try self.conn.ReadEvent()
+			match ev {
+				.Headers(evSid, hdrs, endStream) => {
+					if evSid == sid {
+						if !hasInitialHeaders {
+							hasInitialHeaders = true
+							headers = hdrs
+						} else {
+							trailers.AppendAll(hdrs)
+						}
+						if endStream {
+							return .Ok(H2Response.FromParts(sid, headers, body, trailers))
+						}
+					}
+				}
+				.Data(evSid, chunk, endStream) => {
+					if evSid == sid {
+						if chunk.Len() > 0 {
+							body.AppendSlice(chunk.AsSlice())
+						}
+						if endStream {
+							return .Ok(H2Response.FromParts(sid, headers, body, trailers))
+						}
+					}
+				}
+				.RstStream(evSid, code) => {
+					if evSid == sid {
+						return .Err(.RstStreamReceived(evSid, code))
+					}
+				}
+				.GoAway(lastSid, code, dbg) => {
+					return .Err(.GoAwayReceived(lastSid, code, dbg))
+				}
+			}
+		}
+		.Err(.ProtocolError("missing response for stream " + (sid as I64).ToString()))
+	}
+
 	/// Sends a single HTTP/2 request and waits for its complete response (including body and trailers).
 
 	pub fun Request(
@@ -202,11 +250,7 @@ def H2Client {
 		body: List[U8],
 	) -> H2Response ! H2Error {
 		let sid = try self.StartRequest(method, path, extraHeaders, body)
-		let resMap = try self.CollectResponses([sid])
-		match resMap.Get(sid) {
-			.Some(resp) => .Ok(resp)
-			.None => .Err(.ProtocolError("missing response for stream " + (sid as I64).ToString()))
-		}
+		self.CollectSingleResponse(sid)
 	}
 
 	/// Sends a graceful `GOAWAY(NO_ERROR)` and closes the connection.

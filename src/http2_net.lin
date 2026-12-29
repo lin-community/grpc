@@ -102,4 +102,7 @@ pub struct H2Conn {
 	initialHeadersSeen: Map[U32, Bool]
 	closed: Bool
 	rawSession: ?H2RawSession
+	encodeBuf: List[U8] = []
+	encodeBuf2: List[U8] = []
+	readScratch: List[U8] = []
 }

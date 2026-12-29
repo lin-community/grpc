@@ -46,8 +46,9 @@ pub struct GrpcFrame {
 	pub data: List[U8]
 }
 
-/// Encodes a single gRPC Length-Prefixed-Message (`compressedFlag: U8` + `4-byte BE length` + `payload`).
-pub fun EncodeGrpcFrame(compressed: Bool, payload: List[U8]) -> List[U8] {
+/// Appends a single gRPC Length-Prefixed-Message (`compressedFlag: U8` + `4-byte BE length` + `payload`)
+/// into `dst` (zero alloc when `dst` has capacity).
+pub fun EncodeGrpcFrameInto(dst: List[U8], compressed: Bool, payload: Slice[U8]) {
 	let n = payload.Len()
 	let lenU32 = n as U32
 	let hdr: Array[U8, 5] = [
@@ -57,11 +58,17 @@ pub fun EncodeGrpcFrame(compressed: Bool, payload: List[U8]) -> List[U8] {
 		((lenU32 >> 8u32) & 0xFFu32) as U8,
 		(lenU32 & 0xFFu32) as U8,
 	]
-	let out: List[U8] = List[U8].WithCapacity(GRPC_FRAME_HEADER_LEN + n)
-	out.AppendSlice(hdr.AsSlice())
+	dst.Reserve(GRPC_FRAME_HEADER_LEN + n)
+	dst.AppendSlice(hdr.AsSlice())
 	if n > 0 {
-		out.AppendSlice(payload.AsSlice())
+		dst.AppendSlice(payload)
 	}
+}
+
+/// Encodes a single gRPC Length-Prefixed-Message (`compressedFlag: U8` + `4-byte BE length` + `payload`).
+pub fun EncodeGrpcFrame(compressed: Bool, payload: List[U8]) -> List[U8] {
+	let out: List[U8] = List[U8].WithCapacity(GRPC_FRAME_HEADER_LEN + payload.Len())
+	EncodeGrpcFrameInto(out, compressed, payload.AsSlice())
 	out
 }
 
@@ -90,17 +97,23 @@ pub fun EncodeGrpcMessages(messages: List[List[U8]]) -> List[U8] {
 	out
 }
 
-/// Decodes one 5-byte length-prefixed gRPC frame starting at `data[offset]`, enforcing `maxMessageSize`.
-/// Returns `(frame, nextOffset)`.
-pub fun DecodeGrpcFrameAt(data: List[U8], offset: I64, maxMessageSize: I64) -> struct(GrpcFrame, I64) ! GrpcError {
-	if offset < 0 || offset > data.Len() || data.Len() - offset < GRPC_FRAME_HEADER_LEN {
+/// Decodes one 5-byte length-prefixed gRPC frame from a zero-copy `Slice[U8]` starting at `offset`,
+/// enforcing `maxMessageSize`. Returns `(frame, nextOffset)`.
+pub fun DecodeGrpcFrameSliceAt(
+	data: Slice[U8],
+	offset: I64,
+	maxMessageSize: I64,
+) -> struct(GrpcFrame, I64) ! GrpcError {
+	let n = data.Len()
+	if offset < 0 || offset > n || n - offset < GRPC_FRAME_HEADER_LEN {
 		return .Err(GrpcError.Internal("truncated gRPC 5-byte message header"))
 	}
 	let flag = data[offset]
 	if flag != 0u8 && flag != 1u8 {
 		return .Err(GrpcError.Internal("invalid gRPC compressed flag: " + (flag as I64).ToString()))
 	}
-	let msgLen = ReadU32BE(data, offset + 1) as I64
+	let msgLen = (((data[offset + 1] as U32) << 24u32) | ((data[offset + 2] as U32) << 16u32) |
+		((data[offset + 3] as U32) << 8u32) | (data[offset + 4] as U32)) as I64
 	let limit = if maxMessageSize > 0 {
 		maxMessageSize
 	} else {
@@ -110,12 +123,24 @@ pub fun DecodeGrpcFrameAt(data: List[U8], offset: I64, maxMessageSize: I64) -> s
 		return .Err(GrpcError.ResourceExhausted("gRPC message size " + msgLen.ToString() + " exceeds limit " + limit.ToString()))
 	}
 	let bodyStart = offset + GRPC_FRAME_HEADER_LEN
-	if msgLen > data.Len() - bodyStart {
+	if msgLen > n - bodyStart {
 		return .Err(GrpcError.Internal("truncated gRPC message body"))
 	}
 	let bodyEnd = bodyStart + msgLen
-	let payload = SliceListU8(data, bodyStart, bodyEnd)
+	let payload: List[U8] = if msgLen > 0 {
+		let p = List[U8].WithCapacity(msgLen)
+		p.AppendSlice(data[bodyStart..bodyEnd])
+		p
+	} else {
+		[]
+	}
 	.Ok(.(GrpcFrame{ compressed: flag == 1u8; data: payload }, bodyEnd))
+}
+
+/// Decodes one 5-byte length-prefixed gRPC frame starting at `data[offset]`, enforcing `maxMessageSize`.
+/// Returns `(frame, nextOffset)`.
+pub fun DecodeGrpcFrameAt(data: List[U8], offset: I64, maxMessageSize: I64) -> struct(GrpcFrame, I64) ! GrpcError {
+	DecodeGrpcFrameSliceAt(data.AsSlice(), offset, maxMessageSize)
 }
 
 /// Decodes one 5-byte length-prefixed gRPC frame from the beginning of `data`.

@@ -613,3 +613,136 @@ fun TestTortureGrpcFramingOversizedBeforeAllocAndMetadata(t: ^testing.Test) {
 		.Ok(_) => t.Fail("0n timeout must fail closed")
 	}
 }
+
+@Test
+fun TestTortureHuffmanTwoSymbolTableAll256AndSliceApi(t: ^testing.Test) {
+	// 1. Round-trip every single byte 0x00..0xFF through HuffmanEncodeSlice + HuffmanDecodeSliceInto.
+	let allBytes = List[U8].WithCapacity(256)
+	var b: I64 = 0
+	for b < 256 {
+		allBytes.Push(b as U8)
+		b += 1
+	}
+	let encAll = HuffmanEncodeSlice(allBytes.AsSlice())
+	let decBuf = List[U8].WithCapacity(256)
+	t.AssertOk(HuffmanDecodeSliceInto(decBuf, encAll.AsSlice()))
+	t.Equal(decBuf.Len(), 256)
+	b = 0
+	for b < 256 {
+		t.Equal(decBuf[b], b as U8)
+		b += 1
+	}
+
+	// 2. Exhaustive 2-symbol pairs covering 5+5, 5+6, 6+5, 6+6, 5+7, 7+5 bit combinations in the 12-bit pair table.
+	let sampleAlphabet = "0123456789aceiostbdfghlmnprvwxyz:/.-_ ABCDEF"
+	let ab = sampleAlphabet.Bytes()
+	let pairSrc = List[U8].WithCapacity(ab.Len() * ab.Len() * 2)
+	var i: I64 = 0
+	for i < ab.Len() {
+		var j: I64 = 0
+		for j < ab.Len() {
+			pairSrc.Push(ab[i])
+			pairSrc.Push(ab[j])
+			j += 1
+		}
+		i += 1
+	}
+	let encPairs = HuffmanEncodeSlice(pairSrc.AsSlice())
+	decBuf.Clear()
+	t.AssertOk(HuffmanDecodeSliceInto(decBuf, encPairs.AsSlice()))
+	t.Equal(decBuf.Len(), pairSrc.Len())
+	i = 0
+	for i < pairSrc.Len() {
+		t.Equal(decBuf[i], pairSrc[i])
+		i += 1
+	}
+
+	// 3. EOS symbol (30 ones) and bad padding (non-1 trailing bits) fail closed in HuffmanDecodeSliceInto.
+	let eosWire: List[U8] = [0xFFu8, 0xFFu8, 0xFFu8, 0xFCu8]
+	decBuf.Clear()
+	match HuffmanDecodeSliceInto(decBuf, eosWire.AsSlice()) {
+		.Err(.InvalidHuffmanEos) => {}
+		_ => t.Fail("EOS symbol must fail with InvalidHuffmanEos")
+	}
+	// Single 5-bit '0' (00000) padded with 000 instead of 111 -> InvalidHuffmanPadding.
+	let badPad: List[U8] = [0x00u8]
+	decBuf.Clear()
+	match HuffmanDecodeSliceInto(decBuf, badPad.AsSlice()) {
+		.Err(.InvalidHuffmanPadding) => {}
+		_ => t.Fail("zero-padded trailing bits must fail with InvalidHuffmanPadding")
+	}
+}
+
+@Test
+fun TestTortureHpackSliceCodecBombAndH2FlowControlEdges(t: ^testing.Test) {
+	// 1. Zero-alloc EncodeInto + DecodeSlice round-trip & HPACK bomb rejection.
+	var enc = HpackEncoder.New()
+	var dec = HpackDecoder.New()
+	dec.SetMaxHeaderListSize(512)
+	let wire = List[U8].WithCapacity(256)
+	let headers: List[HpackHeader] = [
+		HpackHeader.New(":method", "POST"),
+		HpackHeader.New(":scheme", "https"),
+		HpackHeader.New(":path", "/pkg.Svc/Echo"),
+		HpackHeader.New(":authority", "api.example.com"),
+		HpackHeader.New("content-type", "application/grpc+proto"),
+	]
+	enc.EncodeInto(wire, headers)
+	let decoded = t.AssertOk(dec.DecodeSlice(wire.AsSlice()))
+	t.Equal(decoded.Len(), 5)
+	t.AssertOk(ValidateH2Headers(decoded, false, false))
+
+	// HPACK bomb: repeated indexed references to a 100B dynamic entry exceeding maxHeaderListSize (512B).
+	var bombEnc = HpackEncoder.New()
+	var bombDec = HpackDecoder.New()
+	bombDec.SetMaxHeaderListSize(512)
+	let bigVal = "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+	let seedBlock = bombEnc.Encode([HpackHeader.New("x-bomb", bigVal)])
+	_ = t.AssertOk(bombDec.DecodeSlice(seedBlock.AsSlice()))
+	// Dynamic index 62 repeated 10 times = 10 * (6 + 100 + 32) = 1380B > 512B -> fail closed!
+	let bombBlock: List[U8] = [
+		0xBEu8, 0xBEu8, 0xBEu8, 0xBEu8, 0xBEu8, 0xBEu8, 0xBEu8, 0xBEu8, 0xBEu8, 0xBEu8,
+	]
+	match bombDec.DecodeSlice(bombBlock.AsSlice()) {
+		.Err(.TableSizeExceedsLimit(_, _)) => {}
+		_ => t.Fail("HPACK indexed expansion bomb must fail with TableSizeExceedsLimit")
+	}
+
+	// 2. EncodeH2FrameInto / DecodeH2FrameSliceAt + EncodeGrpcFrameInto / DecodeGrpcFrameSliceAt + malformed edges.
+	let grpcBuf = List[U8].WithCapacity(64)
+	EncodeGrpcFrameInto(grpcBuf, false, "slice-grpc-payload".Bytes())
+	let gf = t.AssertOk(DecodeGrpcFrameSliceAt(grpcBuf.AsSlice(), 0, 4096))
+	t.Equal(gf.0.compressed, false)
+	t.Equal(BytesToString(gf.0.data), "slice-grpc-payload")
+
+	let h2Buf = List[U8].WithCapacity(64)
+	t.AssertOk(EncodeH2FrameInto(h2Buf, H2Frame.Data(3u32, grpcBuf, true)))
+	let hf = t.AssertOk(DecodeH2FrameSliceAt(h2Buf.AsSlice(), 0, 16384))
+	t.Equal(hf.0.streamId, 3u32)
+	t.Equal(hf.0.payload.Len(), grpcBuf.Len())
+	// Oversized frame header (> maxFrameSize) fails closed before payload copy.
+	match DecodeH2FrameSliceAt(h2Buf.AsSlice(), 0, 4) {
+		.Err(.FrameSizeError(_)) => {}
+		_ => t.Fail("oversized H2 frame must fail with FrameSizeError")
+	}
+
+	// 3. Flow-control window overflow & zero WINDOW_UPDATE fail closed.
+	var fc = H2FlowControl.New()
+	fc.EnsureStream(1u32)
+	match fc.ApplySendWindowUpdate(0u32, 0) {
+		.Err(.ProtocolError(_)) => {}
+		_ => t.Fail("zero connection WINDOW_UPDATE must fail")
+	}
+	match fc.ApplySendWindowUpdate(0u32, H2_MAX_WINDOW_SIZE) {
+		.Err(.FlowControlError(_)) => {}
+		_ => t.Fail("overflowing connection send window (> 2^31-1) must fail")
+	}
+	match fc.ApplySendWindowUpdate(1u32, H2_MAX_WINDOW_SIZE) {
+		.Err(.FlowControlError(_)) => {}
+		_ => t.Fail("overflowing stream send window (> 2^31-1) must fail")
+	}
+	match fc.OnPeerInitialWindowSize(H2_MAX_WINDOW_SIZE + 1) {
+		.Err(.FlowControlError(_)) => {}
+		_ => t.Fail("SETTINGS_INITIAL_WINDOW_SIZE > 2^31-1 must fail")
+	}
+}

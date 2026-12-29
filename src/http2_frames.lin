@@ -22,29 +22,38 @@ pub fun EncodeH2FrameHeader(
 	])
 }
 
+/// Appends an encoded RFC 9113 HTTP/2 frame into `dst` (zero alloc when `dst` has capacity).
+pub fun EncodeH2FrameInto(dst: List[U8], frame: H2Frame) -> Unit ! H2Error {
+	let n = frame.payload.Len()
+	let hdr = try EncodeH2FrameHeader(frame.frameType, frame.flags, frame.streamId, n)
+	dst.Reserve(H2_FRAME_HEADER_LEN + n)
+	dst.AppendSlice(hdr.AsSlice())
+	if n > 0 {
+		dst.AppendSlice(frame.payload.AsSlice())
+	}
+	.Ok(.())
+}
+
 /// Encodes an `H2Frame` into its RFC 9113 wire representation (9-byte header + payload).
 pub fun EncodeH2Frame(frame: H2Frame) -> List[U8] ! H2Error {
 	let n = frame.payload.Len()
-	let hdr = try EncodeH2FrameHeader(frame.frameType, frame.flags, frame.streamId, n)
 	let out: List[U8] = List[U8].WithCapacity(H2_FRAME_HEADER_LEN + n)
-	out.AppendSlice(hdr.AsSlice())
-	if n > 0 {
-		out.AppendSlice(frame.payload.AsSlice())
-	}
+	try EncodeH2FrameInto(out, frame)
 	.Ok(out)
 }
 
-/// Decodes one RFC 9113 HTTP/2 frame from `data[offset..]`, enforcing `maxFrameSize`.
+/// Decodes one RFC 9113 HTTP/2 frame from a zero-copy `Slice[U8]` starting at `offset`, enforcing `maxFrameSize`.
 /// Returns `(frame, nextOffset)` (absolute index after the frame) or `.Err(.UnexpectedEof)` if more bytes are needed.
-pub fun DecodeH2FrameAt(data: List[U8], offset: I64, maxFrameSize: I64) -> struct(H2Frame, I64) ! H2Error {
-	if offset < 0 || offset > data.Len() {
+pub fun DecodeH2FrameSliceAt(data: Slice[U8], offset: I64, maxFrameSize: I64) -> struct(H2Frame, I64) ! H2Error {
+	let n = data.Len()
+	if offset < 0 || offset > n {
 		return .Err(.UnexpectedEof)
 	}
-	let avail = data.Len() - offset
+	let avail = n - offset
 	if avail < H2_FRAME_HEADER_LEN {
 		return .Err(.UnexpectedEof)
 	}
-	let payloadLen = ReadU24BE(data, offset)
+	let payloadLen = ((data[offset] as I64) << 16) | ((data[offset + 1] as I64) << 8) | (data[offset + 2] as I64)
 	let limit = if maxFrameSize > 0 {
 		maxFrameSize
 	} else {
@@ -59,14 +68,27 @@ pub fun DecodeH2FrameAt(data: List[U8], offset: I64, maxFrameSize: I64) -> struc
 	let totalLen = H2_FRAME_HEADER_LEN + payloadLen
 	let frameType = H2FrameType.FromU8(data[offset + 3])
 	let flags = data[offset + 4]
-	let streamId = ReadU32BE(data, offset + 5) & 0x7FFFFFFFu32
-	let payload = SliceListU8(data, offset + H2_FRAME_HEADER_LEN, offset + totalLen)
+	let streamId = (((data[offset + 5] as U32) << 24u32) | ((data[offset + 6] as U32) << 16u32) |
+		((data[offset + 7] as U32) << 8u32) | (data[offset + 8] as U32)) & 0x7FFFFFFFu32
+	let payload: List[U8] = if payloadLen > 0 {
+		let p = List[U8].WithCapacity(payloadLen)
+		p.AppendSlice(data[offset + H2_FRAME_HEADER_LEN..offset + totalLen])
+		p
+	} else {
+		[]
+	}
 	.Ok(.(H2Frame{
 		frameType: frameType
 		flags: flags
 		streamId: streamId
 		payload: payload
 	}, offset + totalLen))
+}
+
+/// Decodes one RFC 9113 HTTP/2 frame from `data[offset..]`, enforcing `maxFrameSize`.
+/// Returns `(frame, nextOffset)` (absolute index after the frame) or `.Err(.UnexpectedEof)` if more bytes are needed.
+pub fun DecodeH2FrameAt(data: List[U8], offset: I64, maxFrameSize: I64) -> struct(H2Frame, I64) ! H2Error {
+	DecodeH2FrameSliceAt(data.AsSlice(), offset, maxFrameSize)
 }
 
 /// Decodes one RFC 9113 HTTP/2 frame from the start of `data`, enforcing `maxFrameSize`.

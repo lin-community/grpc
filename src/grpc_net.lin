@@ -303,37 +303,37 @@ struct GrpcRoute {
 // GrpcServer
 // ============================================================================
 
-fun CloneGrpcRoutes(routes: List[GrpcRoute]) -> List[GrpcRoute] {
-	let out: List[GrpcRoute] = List[GrpcRoute].WithCapacity(routes.Len())
+fun BuildGrpcRouteMap(routes: List[GrpcRoute]) -> Map[String, GrpcHandler] {
+	let m: Map[String, GrpcHandler] = [:]
 	var i: I64 = 0
 	for i < routes.Len() {
-		out.Push(routes[i])
+		m.Set(routes[i].path, routes[i].handler)
 		i += 1
 	}
-	out
+	m
 }
 
-fun DispatchGrpcH2Request(routes: List[GrpcRoute], maxMessageSize: I64, h2Req: H2Request) -> H2Response {
-	let start = time.Instant.Now()
+fun DispatchGrpcH2Request(routeMap: Map[String, GrpcHandler], maxMessageSize: I64, h2Req: H2Request) -> H2Response {
 	let grpcReq = match ParseGrpcRequestFromH2(h2Req, maxMessageSize) {
 		.Ok(r) => r
 		.Err(ge) => {
 			return GrpcResponseToH2(GrpcResponse.Error(ge.status, ge.message))
 		}
 	}
-	var i: I64 = 0
-	for i < routes.Len() {
-		if routes[i].path == grpcReq.path {
-			let handler = routes[i].handler
-			let resp = handler(grpcReq)
-			if grpcReq.timeoutNs > 0 && start.Elapsed().AsNanos() > grpcReq.timeoutNs {
-				return GrpcResponseToH2(GrpcResponse.Error(.DeadlineExceeded, "gRPC request deadline exceeded"))
+	match routeMap.Get(grpcReq.path) {
+		.Some(handler) => {
+			if grpcReq.timeoutNs > 0 {
+				let start = time.Instant.Now()
+				let resp = handler(grpcReq)
+				if start.Elapsed().AsNanos() > grpcReq.timeoutNs {
+					return GrpcResponseToH2(GrpcResponse.Error(.DeadlineExceeded, "gRPC request deadline exceeded"))
+				}
+				return GrpcResponseToH2(resp)
 			}
-			return GrpcResponseToH2(resp)
+			GrpcResponseToH2(handler(grpcReq))
 		}
-		i += 1
+		.None => GrpcResponseToH2(GrpcResponse.Error(.Unimplemented, "method not found: " + grpcReq.path))
 	}
-	GrpcResponseToH2(GrpcResponse.Error(.Unimplemented, "method not found: " + grpcReq.path))
 }
 
 pub struct GrpcServer {
@@ -442,9 +442,9 @@ def GrpcServer {
 	/// Accepts and serves all multiplexed RPCs on a single client HTTP/2 connection until EOF or `GOAWAY`.
 
 	pub fun ServeOne(self) -> Unit ! GrpcError {
-		let routesSnapshot = CloneGrpcRoutes(self.routes)
+		let routeMap = BuildGrpcRouteMap(self.routes)
 		let maxSize = self.maxMessageSize
-		match self.h2.ServeOne((req: H2Request) => { DispatchGrpcH2Request(routesSnapshot, maxSize, req) }) {
+		match self.h2.ServeOne((req: H2Request) => { DispatchGrpcH2Request(routeMap, maxSize, req) }) {
 			.Ok(_) => .Ok(.())
 			.Err(e) => .Err(MapH2ErrorToGrpc(e))
 		}
@@ -453,9 +453,9 @@ def GrpcServer {
 	/// Accepts and serves incoming gRPC connections concurrently until `Close()` is called.
 
 	pub fun Serve(self) -> Unit ! GrpcError {
-		let routesSnapshot = CloneGrpcRoutes(self.routes)
+		let routeMap = BuildGrpcRouteMap(self.routes)
 		let maxSize = self.maxMessageSize
-		match self.h2.Serve((req: H2Request) => { DispatchGrpcH2Request(routesSnapshot, maxSize, req) }) {
+		match self.h2.Serve((req: H2Request) => { DispatchGrpcH2Request(routeMap, maxSize, req) }) {
 			.Ok(_) => .Ok(.())
 			.Err(e) => .Err(MapH2ErrorToGrpc(e))
 		}

@@ -1,4 +1,6 @@
 /// Returns `true` when `b` is a valid lowercase RFC 9110/9113 HTTP/2 field-name token byte.
+@NoGC
+@Inline
 fun IsLowercaseTokenByte(b: U8) -> Bool {
 	if (b >= b'a' && b <= b'z') || (b >= b'0' && b <= b'9') {
 		return true
@@ -8,29 +10,68 @@ fun IsLowercaseTokenByte(b: U8) -> Bool {
 		b == b'~'
 }
 
+@NoGC
+@Inline
+// SAFETY: Caller guarantees `p[start..n]` is valid and pinned.
+unsafe fun ScanInvalidHeaderNamePtr(p: *U8, start: I64, n: I64) -> I64 {
+	unsafe {
+		var i = start
+		for i < n {
+			let b = p[i]
+			if !IsLowercaseTokenByte(b) {
+				return i
+			}
+			i += 1
+		}
+		-1
+	}
+}
+
+@NoGC
+@Inline
+// SAFETY: Caller guarantees `p[0..n]` is valid and pinned.
+unsafe fun ScanInvalidHeaderValuePtr(p: *U8, n: I64) -> I64 {
+	unsafe {
+		var i: I64 = 0
+		for i < n {
+			let b = p[i]
+			if b == 0x7Fu8 || (b < 0x20u8 && b != 0x09u8) {
+				return i
+			}
+			i += 1
+		}
+		-1
+	}
+}
+
 /// Validates a single HTTP/2 header field name per RFC 9113 §8.2.1:
 /// non-empty, lowercase HTTP token bytes only (except optional leading `:` for pseudo-headers).
 fun ValidateH2HeaderName(name: String) -> Unit ! H2Error {
-	if name.Len() == 0 {
+	let bs = name.Bytes()
+	let n = bs.Len()
+	if n == 0 {
 		return .Err(.ProtocolError("empty header field name"))
 	}
 	var start: I64 = 0
-	if name.ByteAt(0) == b':' {
-		if name.Len() == 1 {
+	if bs[0] == b':' {
+		if n == 1 {
 			return .Err(.ProtocolError("empty pseudo-header field name"))
 		}
 		start = 1
 	}
-	var i = start
-	for i < name.Len() {
-		let b = name.ByteAt(i)
+	var badIdx: I64 = -1
+	fixed (bs) {
+		// SAFETY: `bs` is pinned and `0 <= start <= n == bs.Len()`.
+		unsafe {
+			badIdx = ScanInvalidHeaderNamePtr(bs.AsPtr(), start, n)
+		}
+	}
+	if badIdx >= 0 {
+		let b = bs[badIdx]
 		if b >= b'A' && b <= b'Z' {
 			return .Err(.ProtocolError("header field name " + name + " contains uppercase characters (must be lowercase)"))
 		}
-		if !IsLowercaseTokenByte(b) {
-			return .Err(.ProtocolError("header field name " + name + " contains invalid byte " + (b as I64).ToString()))
-		}
-		i += 1
+		return .Err(.ProtocolError("header field name " + name + " contains invalid byte " + (b as I64).ToString()))
 	}
 	.Ok(.())
 }
@@ -38,21 +79,33 @@ fun ValidateH2HeaderName(name: String) -> Unit ! H2Error {
 /// Validates a single HTTP/2 header field value per RFC 9113 §8.2.1:
 /// rejects NUL (`0x00`), CR (`0x0D`), LF (`0x0A`), other CTLs (`< 0x20` except HTAB `0x09`), and DEL (`0x7F`).
 fun ValidateH2HeaderValue(name: String, value: String) -> Unit ! H2Error {
-	var i: I64 = 0
-	for i < value.Len() {
-		let b = value.ByteAt(i)
-		if b == 0x00u8 || b == 0x0Au8 || b == 0x0Du8 || b == 0x7Fu8 || (b < 0x20u8 && b != 0x09u8) {
-			return .Err(.ProtocolError("header field " + name + " value contains forbidden control byte " + (b as I64).ToString()))
+	let bs = value.Bytes()
+	let n = bs.Len()
+	if n == 0 {
+		return .Ok(.())
+	}
+	var badIdx: I64 = -1
+	fixed (bs) {
+		// SAFETY: `bs` is pinned and `n == bs.Len()`.
+		unsafe {
+			badIdx = ScanInvalidHeaderValuePtr(bs.AsPtr(), n)
 		}
-		i += 1
+	}
+	if badIdx >= 0 {
+		return .Err(.ProtocolError("header field " + name + " value contains forbidden control byte " + (bs[badIdx] as I64).ToString()))
 	}
 	.Ok(.())
 }
 
 /// Returns `true` when `name` is an HTTP/1.x connection-specific header forbidden by RFC 9113 §8.2.2.
 fun IsForbiddenH2ConnectionHeader(name: String) -> Bool {
-	name == "connection" || name == "keep-alive" || name == "proxy-connection" ||
-		name == "transfer-encoding" || name == "upgrade"
+	match name.Len() {
+		7 => name == "upgrade"
+		10 => name == "connection" || name == "keep-alive"
+		16 => name == "proxy-connection"
+		17 => name == "transfer-encoding"
+		_ => false
+	}
 }
 
 /// Validates that every HTTP/2 header field name and value conforms to RFC 9113 §8.2.1
@@ -68,15 +121,14 @@ fun ValidateH2HeaderNames(headers: List[HpackHeader]) -> Unit ! H2Error {
 }
 
 /// Validates HTTP/2 header field names, values, connection-specific restrictions, and pseudo-header
-/// rules (RFC 9113 §8.2, §8.3): field names must be non-empty lowercase tokens, values must not
-/// contain CR/LF/NUL/CTL bytes, connection-specific headers are rejected, pseudo-headers must
-/// precede regular headers, no pseudo-header name may repeat, `isResponse` restricts the set to
-/// `:status`, and trailers must not contain any pseudo-header fields.
+/// rules (RFC 9113 §8.2, §8.3) with zero heap allocations on the valid fast path.
 pub fun ValidateH2Headers(headers: List[HpackHeader], isResponse: Bool, isTrailers: Bool) -> Unit ! H2Error {
-	let seenPseudo: Map[String, Bool] = [:]
+	// 5-bit mask for seen pseudo-headers: 1=:method, 2=:scheme, 4=:authority, 8=:path, 16=:status
+	var seenMask: U32 = 0u32
 	var sawRegular = false
 	var i: I64 = 0
-	for i < headers.Len() {
+	let n = headers.Len()
+	for i < n {
 		let name = headers[i].name
 		let value = headers[i].value
 		_ = try ValidateH2HeaderName(name)
@@ -88,23 +140,33 @@ pub fun ValidateH2Headers(headers: List[HpackHeader], isResponse: Bool, isTraile
 			if sawRegular {
 				return .Err(.ProtocolError("pseudo-header field " + name + " appears after regular header fields"))
 			}
-			if seenPseudo.Has(name) {
-				return .Err(.ProtocolError("duplicate pseudo-header field " + name))
-			}
-			let allowed = if isResponse {
-				name == ":status"
+			let bit: U32 = if isResponse {
+				if name == ":status" { 16u32 } else { 0u32 }
 			} else {
-				name == ":method" || name == ":scheme" || name == ":authority" || name == ":path"
+				if name == ":method" {
+					1u32
+				} else if name == ":scheme" {
+					2u32
+				} else if name == ":authority" {
+					4u32
+				} else if name == ":path" {
+					8u32
+				} else {
+					0u32
+				}
 			}
-			if !allowed {
+			if bit == 0u32 {
 				return .Err(.ProtocolError("invalid pseudo-header field " + name))
 			}
-			seenPseudo.Set(name, true)
+			if (seenMask & bit) != 0u32 {
+				return .Err(.ProtocolError("duplicate pseudo-header field " + name))
+			}
+			seenMask = seenMask | bit
 		} else {
 			if IsForbiddenH2ConnectionHeader(name) {
 				return .Err(.ProtocolError("connection-specific header field " + name + " is forbidden in HTTP/2"))
 			}
-			if name == "te" && value != "trailers" {
+			if name.Len() == 2 && name == "te" && value != "trailers" {
 				return .Err(.ProtocolError(#"HTTP/2 te header field value must be "trailers""#))
 			}
 			sawRegular = true
@@ -130,24 +192,75 @@ pub fun AllocateClientStreamId(var nextStreamId: U32) -> U32 ! H2Error {
 	.Ok(sid)
 }
 
-/// Partitions `rawHeaders` into pseudo-header values (first occurrence wins) and regular headers.
-/// Callers parsing untrusted wire blocks should validate them with `ValidateH2Headers` first.
-fun SplitPseudoHeaders(rawHeaders: List[HpackHeader]) -> struct(Map[String, String], List[HpackHeader]) {
-	let pseudo: Map[String, String] = [:]
-	let regular: List[HpackHeader] = []
+struct H2PseudoSplit {
+	method: String
+	scheme: String
+	authority: String
+	path: String
+	status: String
+	hasStatus: Bool
+	regular: List[HpackHeader]
+}
+
+/// Partitions `rawHeaders` into stack-allocated pseudo-header fields (first occurrence wins) and
+/// regular headers without allocating a `Map[String, String]`.
+fun SplitPseudoHeaders(rawHeaders: List[HpackHeader]) -> H2PseudoSplit {
+	var method = ""
+	var hasMethod = false
+	var scheme = ""
+	var hasScheme = false
+	var authority = ""
+	var hasAuthority = false
+	var path = ""
+	var hasPath = false
+	var status = ""
+	var hasStatus = false
+	let n = rawHeaders.Len()
+	let regular: List[HpackHeader] = List[HpackHeader].WithCapacity(n)
 	var i: I64 = 0
-	for i < rawHeaders.Len() {
+	for i < n {
 		let h = rawHeaders[i]
-		if h.name.StartsWith(":") {
-			if !pseudo.Has(h.name) {
-				pseudo.Set(h.name, h.value)
+		if h.name.Len() > 0 && h.name.ByteAt(0) == b':' {
+			if h.name == ":method" {
+				if !hasMethod {
+					method = h.value
+					hasMethod = true
+				}
+			} else if h.name == ":scheme" {
+				if !hasScheme {
+					scheme = h.value
+					hasScheme = true
+				}
+			} else if h.name == ":authority" {
+				if !hasAuthority {
+					authority = h.value
+					hasAuthority = true
+				}
+			} else if h.name == ":path" {
+				if !hasPath {
+					path = h.value
+					hasPath = true
+				}
+			} else if h.name == ":status" {
+				if !hasStatus {
+					status = h.value
+					hasStatus = true
+				}
 			}
 		} else {
 			regular.Push(h)
 		}
 		i += 1
 	}
-	.(pseudo, regular)
+	H2PseudoSplit{
+		method: method
+		scheme: scheme
+		authority: authority
+		path: path
+		status: status
+		hasStatus: hasStatus
+		regular: regular
+	}
 }
 
 def H2Request {
@@ -161,11 +274,11 @@ def H2Request {
 		let split = SplitPseudoHeaders(rawHeaders)
 		H2Request{
 			streamId: streamId
-			method: split.0.GetOr(":method", "")
-			scheme: split.0.GetOr(":scheme", "")
-			authority: split.0.GetOr(":authority", "")
-			path: split.0.GetOr(":path", "")
-			headers: split.1
+			method: split.method
+			scheme: split.scheme
+			authority: split.authority
+			path: split.path
+			headers: split.regular
 			body: body
 			trailers: trailers
 		}
@@ -236,14 +349,18 @@ def H2Response {
 		trailers: List[HpackHeader],
 	) -> H2Response {
 		let split = SplitPseudoHeaders(rawHeaders)
-		let status = match ParseAsciiInt(split.0.GetOr(":status", "")) {
-			.Some(code) => code
-			.None => 0
+		let status = if split.hasStatus {
+			match ParseAsciiInt(split.status) {
+				.Some(code) => code
+				.None => 0
+			}
+		} else {
+			0
 		}
 		H2Response{
 			streamId: streamId
 			status: status
-			headers: split.1
+			headers: split.regular
 			body: body
 			trailers: trailers
 		}
