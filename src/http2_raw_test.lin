@@ -997,6 +997,7 @@ fun RunH2RawFullDuplexClient(
 	upPayload: List[U8],
 	downSeed: I64,
 	clientDone: Channel[Bool],
+	serverDone: Channel[Bool],
 ) {
 	defer {
 		_ = clientDone.TrySend(true)
@@ -1009,6 +1010,9 @@ fun RunH2RawFullDuplexClient(
 		}
 	}
 	defer {
+		// Symmetric Windows-safe teardown: wait for server to finish reading all client frames
+		// before closing the TCP/TLS socket so Winsock never sends RST while server reads final frames.
+		_ = serverDone.RecvTimeoutMs(15000)
 		cSess.Close()
 	}
 	var cStream = match cSess.OpenRawStream("POST", "/raw/full-duplex", "duplex.example", [HpackHeader.New("x-duplex-mode", label)]) {
@@ -1106,8 +1110,12 @@ fun RunH2RawStreamFullDuplexConcurrent(
 	let upPayload = MakeDeterministicPayload(totalBytes, upSeed)
 	let downPayload = MakeDeterministicPayload(totalBytes, downSeed)
 	let clientDone = Channel[Bool].New(1)
+	let serverDone = Channel[Bool].New(1)
 
 	let serverTask = spawn {
+		defer {
+			_ = serverDone.TrySend(true)
+		}
 		var sSess = match H2RawSession.ServerHandshakeTransport(serverTr) {
 			.Ok(s) => s
 			.Err(e) => return "server handshake failed: " + e.Message()
@@ -1196,13 +1204,15 @@ fun RunH2RawStreamFullDuplexConcurrent(
 				srvStats.connWindowUpdatesRecv.ToString() + "," +
 				srvStats.streamWindowUpdatesRecv.ToString() + ")"
 		}
-		// Windows-safe teardown: wait for client to finish reading & closing before closing server session.
+		// Symmetric Windows-safe teardown: signal client that server finished reading all frames,
+		// then wait for client to finish reading & closing before closing server session.
+		_ = serverDone.TrySend(true)
 		_ = clientDone.RecvTimeoutMs(15000)
 		stream.Close()
 		""
 	}
 
-	RunH2RawFullDuplexClient(t, clientTr, label, totalBytes, upPayload, downSeed, clientDone)
+	RunH2RawFullDuplexClient(t, clientTr, label, totalBytes, upPayload, downSeed, clientDone, serverDone)
 	let srvErr = serverTask.Join()
 	t.Equal(srvErr, "")
 }
