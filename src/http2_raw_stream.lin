@@ -337,8 +337,8 @@ def H2RawStream {
 				let rWake = sb.readWake
 				let wWake = sb.writeWake
 				(*st).streams.Set(sid, sb)
-				_ = rWake.TrySend(true)
-				_ = wWake.TrySend(true)
+				_ = rWake.TrySend(.())
+				_ = wWake.TrySend(.())
 			}
 			(*st).SetStreamState(sid, .Closed)
 			inc

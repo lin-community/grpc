@@ -11,8 +11,8 @@ import std.net
 pub struct H2RawSession {
 	stateMu: Mutex[H2RawSessionState]
 	writeMu: Mutex[H2RawWriter]
-	acceptWake: Channel[Bool]
-	readerDone: Channel[Bool]
+	acceptWake: Channel[Unit]
+	readerDone: Channel[Unit]
 	isTls: Bool
 	closedFlag: ?^atomic.Bool = .None
 }
@@ -26,7 +26,7 @@ def H2RawSession {
 			(*st).WakeAllReads()
 			(*st).WakeAllWrites()
 		}
-		_ = self.acceptWake.TrySend(true)
+		_ = self.acceptWake.TrySend(.())
 	}
 
 	fun SendPendingWindowUpdates(self, streamId: U32, connInc: I64, streamInc: I64) {
@@ -82,7 +82,7 @@ def H2RawSession {
 			(*st).SetStreamState(done.streamId, nextState)
 			let isNew = (*st).HandleHeadersEvent(done.streamId, headers, done.endStream)
 			if isNew {
-				_ = acceptWake.TrySend(true)
+				_ = acceptWake.TrySend(.())
 			}
 			let streamClosed = match nextState {
 				.Closed => true
@@ -214,7 +214,7 @@ def H2RawSession {
 				self.stateMu.With { st =>
 					(*st).HandleGoAwayEvent(info.lastStreamId, info.errorCode, info.debugData)
 				}
-				_ = self.acceptWake.TrySend(true)
+				_ = self.acceptWake.TrySend(.())
 			}
 			.Priority => {
 				_ = try ParsePriorityPayload(frame)
@@ -229,7 +229,7 @@ def H2RawSession {
 
 	fun RunReaderLoop(self, initialReader: H2RawReader) {
 		defer {
-			_ = self.readerDone.TrySend(true)
+			_ = self.readerDone.TrySend(.())
 		}
 		var reader = initialReader
 		for {
@@ -302,13 +302,13 @@ def H2RawSession {
 		let sess = H2RawSession{
 			stateMu: Mutex[H2RawSessionState].New(initState)
 			writeMu: Mutex[H2RawWriter].New(initWriter)
-			acceptWake: Channel[Bool].New(1)
-			readerDone: Channel[Bool].New(1)
+			acceptWake: Channel[Unit].New(1)
+			readerDone: Channel[Unit].New(1)
 			isTls: conn.stream.IsTls()
 			closedFlag: .Some(box atomic.Bool.New(conn.closed))
 		}
 		if conn.closed {
-			_ = sess.readerDone.TrySend(true)
+			_ = sess.readerDone.TrySend(.())
 			return sess
 		}
 		let reader = H2RawReader{
@@ -513,7 +513,7 @@ def H2RawSession {
 			(*st).WakeAllWrites()
 			true
 		}
-		_ = self.acceptWake.TrySend(true)
+		_ = self.acceptWake.TrySend(.())
 		self.writeMu.With { w =>
 			if !(*w).closed {
 				(*w).closed = true

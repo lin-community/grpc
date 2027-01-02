@@ -1,0 +1,284 @@
+//! Permanent negative, security, and fault-injection regression tests for gRPC and HTTP/2.
+
+@file:When(BuildTarget.IS_TEST)
+
+import std.net
+import std.testing
+
+@Test
+fun TestGrpcFrameOversizeFlagAndTruncationNegatives(t: ^testing.Test) {
+	// 1. Truncated 1..4 byte headers must fail cleanly.
+	var sz: I64 = 0
+	for sz < 5 {
+		let shortBuf: List[U8] = []
+		var k: I64 = 0
+		for k < sz {
+			shortBuf.Push(0u8)
+			k += 1
+		}
+		match DecodeGrpcFrameSliceAt(shortBuf.AsSlice(), 0, 1024) {
+			.Ok(_) => t.Fail("expected error for truncated gRPC header len=" + sz.ToString())
+			.Err(e) => t.Assert(e.status == .Internal)
+		}
+		sz += 1
+	}
+
+	// 2. Invalid compressed flag (2u8) must fail cleanly.
+	let badFlag: List[U8] = [2u8, 0u8, 0u8, 0u8, 1u8, 0x41u8]
+	match DecodeGrpcFrameSliceAt(badFlag.AsSlice(), 0, 1024) {
+		.Ok(_) => t.Fail("expected error for invalid compressed flag 2")
+		.Err(e) => t.Assert(e.status == .Internal)
+	}
+
+	// 3. Oversized gRPC payload must fail with ResourceExhausted before reading body.
+	let bigPayload: List[U8] = List[U8].WithCapacity(256)
+	var i: I64 = 0
+	for i < 256 {
+		bigPayload.Push((i & 0xFF) as U8)
+		i += 1
+	}
+	let framed = EncodeGrpcMessage(bigPayload)
+	match DecodeGrpcFrameSliceAt(framed.AsSlice(), 0, 128) {
+		.Ok(_) => t.Fail("expected ResourceExhausted for payload > maxMessageSize")
+		.Err(e) => t.Assert(e.status == .ResourceExhausted)
+	}
+
+	// 4. Truncated payload body (declared 64 bytes, only 10 bytes present).
+	let truncBody: List[U8] = [0u8, 0u8, 0u8, 0u8, 64u8, 1u8, 2u8, 3u8, 4u8, 5u8]
+	match DecodeGrpcFrameSliceAt(truncBody.AsSlice(), 0, 1024) {
+		.Ok(_) => t.Fail("expected error for truncated gRPC frame payload")
+		.Err(_) => {}
+	}
+}
+
+@Test
+fun TestGrpcTimeoutDeadlineParsingNegatives(t: ^testing.Test) {
+	let badInputs: List[String] = ["", "S", "1234567890S", "10X", "-5S", "1.5S", "abcM", "5s"]
+	var i: I64 = 0
+	for i < badInputs.Len() {
+		match ParseGrpcTimeoutNs(badInputs[i]) {
+			.Ok(_) => t.Fail("expected invalid grpc-timeout for: " + badInputs[i])
+			.Err(e) => t.Assert(e.status == .InvalidArgument)
+		}
+		i += 1
+	}
+
+	// Valid boundary units + huge overflow clamp.
+	let ms = match ParseGrpcTimeoutNs("250m") {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e.Format())
+			0
+		}
+	}
+	t.Equal(ms, 250_000_000)
+	let clamped = match ParseGrpcTimeoutNs("99999999H") {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e.Format())
+			0
+		}
+	}
+	t.Assert(clamped > 0)
+}
+
+@Test
+fun TestHttp2FrameFaultParsingNegatives(t: ^testing.Test) {
+	// 1. Oversized frame exceeds maxFrameSize.
+	let oversizeHdr: List[U8] = [0u8, 0x40u8, 0x01u8, 0u8, 0u8, 0u8, 0u8, 0u8, 1u8]
+	match DecodeH2FrameSliceAt(oversizeHdr.AsSlice(), 0, 16384) {
+		.Ok(_) => t.Fail("expected FrameSizeError for payload > maxFrameSize")
+		.Err(_) => {}
+	}
+
+	// 2. Malformed RST_STREAM (payload length != 4).
+	let badRstFrame = H2Frame{
+		frameType: .RstStream
+		flags: 0u8
+		streamId: 1u32
+		payload: [0u8, 0u8]
+	}
+	match ParseRstStreamPayload(badRstFrame) {
+		.Ok(_) => t.Fail("expected error for 2-byte RST_STREAM payload")
+		.Err(_) => {}
+	}
+
+	// 3. Zero WINDOW_UPDATE increment must fail with protocol error.
+	let zeroWu = H2Frame{
+		frameType: .WindowUpdate
+		flags: 0u8
+		streamId: 1u32
+		payload: [0u8, 0u8, 0u8, 0u8]
+	}
+	match ParseWindowUpdatePayload(zeroWu) {
+		.Ok(_) => t.Fail("expected error for zero WINDOW_UPDATE increment")
+		.Err(_) => {}
+	}
+
+	// 4. Malformed PING (payload length != 8).
+	let badPing = H2Frame{
+		frameType: .Ping
+		flags: 0u8
+		streamId: 0u32
+		payload: [1u8, 2u8, 3u8]
+	}
+	match ParsePingPayload(badPing) {
+		.Ok(_) => t.Fail("expected error for 3-byte PING payload")
+		.Err(_) => {}
+	}
+}
+
+@When(BuildTarget.HAS_NET)
+@Test
+fun TestGrpcLiveOversizeDeadlineAndRstRecovery(t: ^testing.Test) {
+	// Part A: GrpcServer oversize rejection + deadline propagation + healthy recovery.
+	var srvOpts = GrpcServerOptions.Default()
+	srvOpts.maxMessageSize = 512
+	var srv = match GrpcServer.BindWithOptions("127.0.0.1", 0, srvOpts) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail("BindWithOptions failed: " + e.Format())
+			return
+		}
+	}
+	defer {
+		srv.Close()
+	}
+
+	srv.RegisterUnary("/fault.Svc/Echo", (req: GrpcRequest) => {
+		if req.timeoutNs <= 0 {
+			return GrpcResponse{
+				status: .InvalidArgument
+				message: "missing deadline"
+				payload: []
+				messages: []
+				headers: Metadata.New()
+				trailers: Metadata.New()
+			}
+		}
+		GrpcResponse.Ok(req.payload)
+	})
+
+	let port = srv.Port()
+	let srvTask = spawn {
+		_ = srv.ServeOne()
+	}
+
+	var cliOpts = GrpcClientOptions.Default()
+	cliOpts.host = "127.0.0.1"
+	cliOpts.port = port
+	cliOpts.maxMessageSize = 512
+	cliOpts.defaultTimeoutNs = 5_000_000_000
+	var cli = match GrpcClient.ConnectWithOptions(cliOpts) {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail("ConnectWithOptions failed: " + e.Format())
+			srvTask.Join()
+			return
+		}
+	}
+
+	// Oversize request rejected by server with ResourceExhausted.
+	let bigReq: List[U8] = List[U8].WithCapacity(1024)
+	var i: I64 = 0
+	for i < 1024 {
+		bigReq.Push(b'x')
+		i += 1
+	}
+	match cli.Unary("/fault.Svc/Echo", bigReq, Metadata.New()) {
+		.Ok(resp) => t.Assert(resp.status == .ResourceExhausted)
+		.Err(e) => t.Assert(e.status == .ResourceExhausted)
+	}
+
+	// Subsequent healthy call with deadline succeeds on the same connection.
+	match cli.Unary("/fault.Svc/Echo", StringToBytes("ok-after-oversize"), Metadata.New()) {
+		.Ok(resp) => {
+			t.Assert(resp.status.IsOk())
+			t.Equal(BytesToString(resp.payload), "ok-after-oversize")
+		}
+		.Err(e) => t.Fail("recovery RPC failed: " + e.Format())
+	}
+
+	cli.Close()
+	srvTask.Join()
+
+	// Part B: H2RawSession RST_STREAM fault injection & sibling stream survival.
+	var listener = match net.TcpListener.Listen(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0u16)) {
+		.Ok(l) => l
+		.Err(e) => {
+			t.Fail("TcpListener.Listen failed: " + e.ToString())
+			return
+		}
+	}
+	defer {
+		listener.Close()
+	}
+	let rawPort = listener.Port()
+	let rawTask = spawn {
+		if let .Ok(sock) = listener.Accept() {
+			if let .Ok(sess0) = H2RawSession.ServerHandshake(sock) {
+				var sess = sess0
+				defer {
+					sess.Close()
+				}
+				// Stream 1: server injects RST_STREAM(Cancel).
+				if let .Ok(s1_0) = sess.AcceptRawStream() {
+					var s1 = s1_0
+					_ = s1.Reset(.Cancel)
+				}
+				// Stream 2: server handles normally, proving session survived RST_STREAM.
+				if let .Ok(s2_0) = sess.AcceptRawStream() {
+					var s2 = s2_0
+					let emptyHdrs: List[HpackHeader] = []
+					_ = s2.SendResponseHeaders(200, emptyHdrs, false)
+					_ = s2.WriteData(b"survived", true)
+				}
+			}
+		}
+	}
+
+	let cliSock = match net.TcpStream.Connect(net.SocketAddr.New(net.IpAddr.LocalhostV4(), rawPort)) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail("TcpStream.Connect failed: " + e.ToString())
+			rawTask.Join()
+			return
+		}
+	}
+	var rawCli = match H2RawSession.ClientHandshake(cliSock) {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail("H2RawSession.ClientHandshake failed: " + e.Message())
+			rawTask.Join()
+			return
+		}
+	}
+	let emptyHdrs: List[HpackHeader] = []
+	if let .Ok(s1_0) = rawCli.OpenRawStream("POST", "/reset", "localhost", emptyHdrs) {
+		var s1 = s1_0
+		match s1.ReadData(1024) {
+			.Ok(_) => t.Fail("expected RstStreamReceived on reset stream")
+			.Err(e) => {
+				match e {
+					.RstStreamReceived(_, code) => t.Assert(code == .Cancel)
+					_ => t.Fail("expected RstStreamReceived, got: " + e.Message())
+				}
+			}
+		}
+	} else {
+		t.Fail("OpenRawStream 1 failed")
+	}
+
+	if let .Ok(s2_0) = rawCli.OpenRawStream("POST", "/ok", "localhost", emptyHdrs) {
+		var s2 = s2_0
+		_ = s2.WriteData(b"", true)
+		match s2.ReadData(1024) {
+			.Ok(body) => t.Equal(BytesToString(body), "survived")
+			.Err(e) => t.Fail("sibling stream after RST failed: " + e.Message())
+		}
+	} else {
+		t.Fail("OpenRawStream 2 failed")
+	}
+	rawCli.Close()
+	rawTask.Join()
+}

@@ -30,21 +30,24 @@ Pure-Lin **RFC 9113 HTTP/2**, **RFC 7541 HPACK** (with 2-symbol 12-bit canonical
 
 ```toml
 [dependencies]
-"lin-community/grpc" = "0.2.6"
+"lin-community/grpc" = "0.2.11"
 ```
 
 The pure-Lin `lin-community/tls` (`>= 0.5.2`) dependency is resolved transitively by `lin fetch .`.
 
-## Benchmarks (Apple M6, `Lin 0.22.0-rc.1 --opt speed`)
+## Benchmarks (Apple Silicon, `Lin 0.22.0 --opt speed`)
 
-| Workload | Before (`0.2.5`) | After (`0.2.6`) | Improvement |
-|---|---:|---:|---|
-| Huffman 198B Encode | 939 kops/s (1,064 ns) | **1,164 kops/s (858 ns)** | **+24.0%** (`@NoGC` packed table + BE `WriteUnaligned`) |
-| Huffman 198B Decode | 443 kops/s (2,257 ns) | **637 kops/s (1,569 ns)** | **+43.8%** (`@NoGC` 12-bit 2-symbol root table, `169 MB/s` on 1.9 KiB) |
-| HPACK 10-hdrs Decode + RFC 9113 Validate (cold) | 98 kops/s (10.19 µs) | **164 kops/s (6.08 µs)** | **+67.6%** (reusable `huffScratch`, zero-alloc bitmask validator) |
-| gRPC Unary RPC (64B, `h2c` loopback) | 16,702 rpc/s (59.9 µs) | **19,023 rpc/s (52.6 µs)** | **+13.9%** (coalesced `writev(2)`, single-stream fast path, O(1) dispatch) |
-| gRPC Unary RPC (4 KiB, `h2c` loopback) | 14,395 rpc/s (69.5 µs) | **17,754 rpc/s (56.3 µs)** | **+23.3%** |
-| gRPC Multiplexed Batch (16 concurrent streams) | 28,994 rpc/s (34.5 µs/rpc) | **46,043 rpc/s (21.7 µs/rpc)** | **+58.8%** (single-`writev` HEADERS+DATA+trailers) |
+Measured with `lin bench --opt speed --time 100ms --samples 3 .`:
+
+| Benchmark | `0.2.11` Median | Throughput | B/op / allocs |
+|---|---:|---:|---:|
+| `BenchGrpcHpackHuffmanRoundtrip4KB` | **34.6 us** | `56.2 MB/s` | `8.8 KB / 5a` |
+| `BenchGrpcHttp2FrameEncodeDecode64KB` | **3.8 us** | `16.21 GB/s` | `64.2 KB / 7a` |
+| `BenchGrpcHpackEncodeDecodeHeaders` | **1.1 us** | `104.8 MB/s` | `387 B / 4a` |
+| `BenchGrpcMessageEncodeDecode1KB` | **920.6 ns** | `1.04 GB/s` | `2.4 KB / 6a` |
+| `BenchTransportPlainRoundTrip1KB` | **29.1 us** | `67.1 MB/s` | `0 B / 0a` |
+
+*Stress verification note: 60s concurrent macOS loopback stress + RST_STREAM/oversize/deadline fault injection passed on Lin `0.22.0` (`--opt speed`); a 24h `x86_64-linux` soak has not been run yet.*
 
 ## Quick Start
 
@@ -121,11 +124,13 @@ Servers can enable TLS with PEM files via `GrpcServer.BindWithOptions` (`tlsEnab
 
 ```bash
 lin fmt -w .
-lin fmt --check
-lin check --deny-warnings
-lin test --no-cache
-lin test --no-cache --race
-lin bench . --samples 5 --time 200ms
+lin fmt --check .
+lin check --deny-warnings --include-tests .
+lin test --no-cache .
+lin test --no-cache --opt speed .
+lin test --no-cache --race .
+lin test --no-cache --ubsan .
+lin bench --opt speed --samples 5 --time 200ms .
 ```
 
 ## License

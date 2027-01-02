@@ -31,8 +31,8 @@ struct H2RawStreamBuffer {
 	remoteEnded: Bool
 	rstCode: ?H2ErrorCode
 	seenPeerHeaders: Bool
-	readWake: Channel[Bool]
-	writeWake: Channel[Bool]
+	readWake: Channel[Unit]
+	writeWake: Channel[Unit]
 }
 
 def H2RawStreamBuffer {
@@ -61,8 +61,8 @@ def H2RawStreamBuffer {
 			remoteEnded: false
 			rstCode: .None
 			seenPeerHeaders: false
-			readWake: Channel[Bool].New(1)
-			writeWake: Channel[Bool].New(1)
+			readWake: Channel[Unit].New(1)
+			writeWake: Channel[Unit].New(1)
 		}
 	}
 
@@ -135,7 +135,7 @@ def H2RawSessionState {
 		var i: I64 = 0
 		for i < keys.Len() {
 			if let .Some(sb) = self.streams.Get(keys[i]) {
-				_ = sb.readWake.TrySend(true)
+				_ = sb.readWake.TrySend(.())
 			}
 			i += 1
 		}
@@ -146,7 +146,7 @@ def H2RawSessionState {
 		var i: I64 = 0
 		for i < keys.Len() {
 			if let .Some(sb) = self.streams.Get(keys[i]) {
-				_ = sb.writeWake.TrySend(true)
+				_ = sb.writeWake.TrySend(.())
 			}
 			i += 1
 		}
@@ -154,7 +154,7 @@ def H2RawSessionState {
 
 	fun WakeStreamWrite(self, streamId: U32) {
 		if let .Some(sb) = self.streams.Get(streamId) {
-			_ = sb.writeWake.TrySend(true)
+			_ = sb.writeWake.TrySend(.())
 		}
 	}
 
@@ -240,7 +240,7 @@ def H2RawSessionState {
 			}
 			let wake = sb.readWake
 			self.streams.Set(sid, sb)
-			_ = wake.TrySend(true)
+			_ = wake.TrySend(.())
 			return false
 		}
 		// New peer-initiated stream (server accepting client request).
@@ -271,7 +271,7 @@ def H2RawSessionState {
 			}
 			let wake = sb.readWake
 			self.streams.Set(sid, sb)
-			_ = wake.TrySend(true)
+			_ = wake.TrySend(.())
 			if padBytes > 0 {
 				let cInc = self.ReserveConnWindowUpdate()
 				let sInc = self.ReserveStreamWindowUpdate(sid)
@@ -298,8 +298,8 @@ def H2RawSessionState {
 			let wWake = sb.writeWake
 			self.streams.Set(sid, sb)
 			let cInc = self.ReleaseUnreadToConnWindow(sid)
-			_ = rWake.TrySend(true)
-			_ = wWake.TrySend(true)
+			_ = rWake.TrySend(.())
+			_ = wWake.TrySend(.())
 			return cInc
 		}
 		0
@@ -356,7 +356,7 @@ def H2RawSessionState {
 
 enum H2ReadStep {
 	Ready(List[U8], I64, I64)
-	Wait(Channel[Bool])
+	Wait(Channel[Unit])
 }
 
 enum H2AcceptStep {
@@ -366,7 +366,7 @@ enum H2AcceptStep {
 
 enum H2WriteWaitStep {
 	CanSend
-	Wait(Channel[Bool])
+	Wait(Channel[Unit])
 }
 
 fun CloneHeadersList(src: List[HpackHeader]) -> List[HpackHeader] {

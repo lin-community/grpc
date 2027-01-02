@@ -70,3 +70,7 @@ jobs:
       - name: Race tests
         if: runner.os == 'Linux'
         run: lin test --no-cache --race .
+
+      - name: UBSan tests
+        if: runner.os == 'Linux'
+        run: lin test --no-cache --ubsan .
