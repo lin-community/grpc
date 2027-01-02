@@ -1,0 +1,91 @@
+# grpc (0.2.11) — Pure-Lin HTTP/2, HPACK & gRPC for Lin Programming Language
+
+> Pure-Lin (`[pure]`, zero FFI, zero `@Extern`/`@Link`) implementation of RFC 9113 HTTP/2, RFC 7541 HPACK with 2-symbol 12-bit canonical Huffman coding, and gRPC client/server over `h2c` prior-knowledge or TLS 1.3 with mandatory ALPN `"h2"`.
+
+- Package: `lin-community/grpc`
+- Version: `0.2.11`
+- Minimum Lin: `>=0.22.0`
+- License: `Apache-2.0`
+- Only Dependency: `lin-community/tls` (`>=0.5.2`, pure Lin)
+- Website: https://lin-community.github.io/grpc/
+- Chinese Docs: https://lin-community.github.io/grpc/zh/
+- Comparison (vs grpc-go / tonic / connect-go): https://lin-community.github.io/grpc/vs/grpc-go-tonic-connect/
+- Guide (HTTP/2 Streaming & mTLS): https://lin-community.github.io/grpc/guides/http2-streaming-and-mtls/
+- Repository: https://github.com/lin-community/grpc
+
+## Installation
+
+```toml
+[dependencies]
+"lin-community/grpc" = "0.2.11"
+```
+
+## Protocol Capabilities
+
+- **RFC 7541 HPACK (`hpack`, `hpack_encoder`, `hpack_decoder`, `hpack_huffman`)**:
+  - 61-entry static table + FIFO dynamic table (4,096 B default, 32 B RFC 7541 §4.1 entry overhead & eviction).
+  - N-bit prefix integer codec (`EncodePrefixInt` / `DecodePrefixInt`).
+  - `@NoGC` 2-symbol 12-bit canonical Huffman encoder & decoder (256 symbols + strict EOS/padding checks).
+  - Indexed, literal-with-incremental-indexing, without-indexing, never-indexed, and dynamic-table-size-update representations.
+  - Verified byte-for-byte against RFC 7541 Appendix C.1–C.6 test vectors.
+- **RFC 9113 HTTP/2 (`http2`, `http2_frames`, `http2_stream`, `http2_flow`, `http2_session`, `http2_server`, `http2_net`, `http2_raw`)**:
+  - 24-byte client connection preface, 9-byte frame header, all standard frames (`DATA`, `HEADERS`, `PRIORITY`, `RST_STREAM`, `SETTINGS` + ACK, `PING` + ACK, `GOAWAY`, `WINDOW_UPDATE`, `CONTINUATION`).
+  - `PADDED` and `PRIORITY` stripping, `CONTINUATION` assembly with anti-DoS caps (`H2_MAX_CONTINUATION_FRAMES`, `H2_MAX_HEADER_BLOCK_BYTES`), stream state machine (`Idle`, `Open`, `HalfClosedLocal`, `HalfClosedRemote`, `Closed`), connection/stream flow control (`65,535` default window + automatic `WINDOW_UPDATE`).
+  - Coalesced single `writev(2)` transmission for `HEADERS+DATA+TRAILERS`, O(1) route dispatch, lock-free atomic close flag, zero-allocation bitmask header validation.
+  - Unified `Transport` (`Plain(net.TcpStream) | Tls(tls.TlsStream)`) with `h2c` prior-knowledge and TLS 1.3 + mandatory ALPN `"h2"`. Strict cert chain + hostname verification by default; never downgrades to plaintext.
+- **gRPC over HTTP/2 (`grpc`, `grpc_codec`, `grpc_net`)**:
+  - 5-byte length-prefixed framing (`1-byte flag + 4-byte BE length + payload`), 4 MiB default `GRPC_DEFAULT_MAX_MESSAGE_SIZE` (`ResourceExhausted`).
+  - All 17 canonical `GrpcStatus` codes (`Ok = 0` .. `Unauthenticated = 16`), HTTP-to-gRPC status mapping, `grpc-message` percent-encoding, `grpc-timeout` (`H`/`M`/`S`/`m`/`u`/`n`).
+  - Multi-value ASCII and Base64 `-bin` `Metadata` for request headers, response headers, and trailers.
+  - Operates on raw `List[U8]` payloads, pairing cleanly with `protobuf` (`EncodeProto()` / `DecodeProto()`).
+
+## Key Public API Exports
+
+- **gRPC Client & Server**:
+  - `GrpcClient`: `Connect`, `ConnectWithOptions`, `SetMaxMessageSize`, `SetTimeoutNs`, `Unary`, `ServerStream`, `ServerStreamFull`, `ClientStream`, `UnaryBatch`, `Close`
+  - `GrpcClientOptions.Default()` (`host`, `port`, `maxMessageSize`, `defaultTimeoutNs`, `tlsEnabled`, `rootCaPem`, `serverName`, `readTimeoutMs`, `writeTimeoutMs`, `connectTimeoutMs`)
+  - `GrpcServer`: `Bind`, `BindWithOptions`, `BindTls`, `Port`, `SetMaxMessageSize`, `RegisterUnary`, `RegisterServerStream`, `RegisterClientStream`, `ServeOne`, `Serve`, `Close`
+  - `GrpcServerOptions.Default()` (`tlsEnabled`, `certPem`, `keyPem`, `maxMessageSize`, `readTimeoutMs`, `writeTimeoutMs`)
+  - `GrpcRequest` (`Unary`, `Stream`), `GrpcResponse` (`Ok`, `OkWithMetadata`, `OkStream`, `Error`, `ErrorWithTrailers`), `GrpcStatus`, `GrpcError`, `Metadata`
+- **HTTP/2 & Transport**:
+  - `H2Client` (`Connect`, `ConnectWithOptions`, `OpenStream`, `StartRequest`, `CollectResponses`, `Request`, `Close`)
+  - `H2Server` (`Bind`, `BindWithOptions`, `BindTls`, `AcceptConn`, `ServeConn`, `ServeOne`, `Serve`, `Close`)
+  - `H2Conn` (`ClientHandshake`, `ClientHandshakeTransport`, `ServerHandshake`, `ServerHandshakeTransport`, `SendHeaders`, `SendData`, `SendResponse`, `SendRstStream`, `SendPing`, `SendGoAway`, `SendWindowUpdate`, `ReadEvent`)
+  - `Transport` (`Plain`, `Tls`), `TransportConfig`, `ConnectTransport`, `AcceptTlsTransport`
+- **Wire Codecs (All Targets)**:
+  - `HpackEncoder`, `HpackDecoder`, `HuffmanEncode`, `HuffmanDecode`, `EncodePrefixInt`, `DecodePrefixInt`
+  - `H2Frame`, `EncodeH2Frame`, `DecodeH2Frame`, `H2HeaderAssembler`, `H2StreamState`, `H2FlowControl`
+  - `EncodeGrpcFrame`, `EncodeGrpcMessage`, `EncodeGrpcMessages`, `DecodeGrpcFrame`, `DecodeGrpcMessages`
+
+## Measured Benchmarks (Apple Silicon, Lin 0.22.0 `--opt speed`)
+
+Command: `lin bench --opt speed --time 100ms --samples 3 .`
+
+- `BenchGrpcHpackHuffmanRoundtrip4KB`: 34.6 us | 56.2 MB/s | 8.8 KB / 5a
+- `BenchGrpcHttp2FrameEncodeDecode64KB`: 3.8 us | 16.21 GB/s | 64.2 KB / 7a
+- `BenchGrpcHpackEncodeDecodeHeaders`: 1.1 us | 104.8 MB/s | 387 B / 4a
+- `BenchGrpcMessageEncodeDecode1KB`: 920.6 ns | 1.04 GB/s | 2.4 KB / 6a
+- `BenchTransportPlainRoundTrip1KB`: 29.1 us | 67.1 MB/s | 0 B / 0a
+
+Stress verification note: 60s concurrent macOS loopback stress + RST_STREAM/oversize/deadline fault injection passed on Lin 0.22.0 (`--opt speed`); a 24h `x86_64-linux` soak has not been run yet.
+
+## Known Limitations
+
+- `H2Conn.SendData` waits synchronously for send-window availability when the peer window is exhausted.
+- `H2Server.ServeConn` buffers each stream's request body before invoking the handler.
+- `ServerStream` and `ClientStream` buffer complete streams in memory rather than streaming incrementally (incremental/bidirectional control is available via `H2Conn`).
+- `maxMessageSize` is enforced after buffering the full message; inbound headers/metadata have no size limit beyond `H2_MAX_HEADER_BLOCK_BYTES`.
+- Live `SetReadTimeoutMs`/`SetWriteTimeoutMs` updates after connect are no-ops for established TLS streams (plaintext `h2c` supports live updates).
+- TLS HTTP/2 strictly requires ALPN `"h2"` on both client and server.
+
+## Verification Commands
+
+```bash
+lin fmt --check .
+lin check --deny-warnings --include-tests .
+lin test --no-cache .
+lin test --no-cache --opt speed .
+lin test --no-cache --race .
+lin test --no-cache --ubsan .
+lin bench --opt speed --time 100ms --samples 3 .
+```

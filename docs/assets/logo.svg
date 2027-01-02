@@ -1,0 +1,22 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64" fill="none">
+  <defs>
+    <linearGradient id="g-bg" x1="6" y1="6" x2="58" y2="58" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#0891b2"/>
+      <stop offset="55%" stop-color="#0e7490"/>
+      <stop offset="100%" stop-color="#0f766e"/>
+    </linearGradient>
+    <linearGradient id="g-stream" x1="14" y1="18" x2="50" y2="46" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#cffafe"/>
+      <stop offset="100%" stop-color="#67e8f9"/>
+    </linearGradient>
+  </defs>
+  <rect x="4" y="4" width="56" height="56" rx="15" fill="url(#g-bg)"/>
+  <rect x="4.75" y="4.75" width="54.5" height="54.5" rx="14.25" stroke="#67e8f9" stroke-opacity="0.34" stroke-width="1.5"/>
+  <!-- Multiplexed HTTP/2 Frame Tracks -->
+  <rect x="13" y="16" width="16" height="7" rx="3.5" fill="#ecfeff"/>
+  <rect x="33" y="16" width="18" height="7" rx="3.5" fill="url(#g-stream)" fill-opacity="0.72"/>
+  <rect x="13" y="28.5" width="24" height="7" rx="3.5" fill="#22d3ee"/>
+  <path d="M41 32h9m-3.5-3.5L50 32l-3.5 3.5" stroke="#ecfeff" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/>
+  <rect x="13" y="41" width="12" height="7" rx="3.5" fill="url(#g-stream)" fill-opacity="0.72"/>
+  <rect x="29" y="41" width="22" height="7" rx="3.5" fill="#ecfeff"/>
+</svg>

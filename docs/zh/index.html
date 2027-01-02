@@ -1,0 +1,639 @@
+<!doctype html>
+<html lang="zh-CN" data-base="../" data-default-lang="zh">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>grpc 0.2.11 · 面向 Lin 编程语言的纯 Lin HTTP/2、HPACK 与 gRPC 库</title>
+  <meta name="description" content="面向 Lin 编程语言（Lin Programming Language / Lin Lang）的 100% 纯 Lin（[pure]，零 FFI）RFC 9113 HTTP/2、RFC 7541 HPACK（含 12-bit 哈夫曼编解码）与 gRPC 客户端/服务端库，支持 h2c 与强制 ALPN h2 的 TLS 1.3。">
+  <link rel="canonical" href="https://lin-community.github.io/grpc/zh/">
+  <link rel="alternate" hreflang="en" href="https://lin-community.github.io/grpc/">
+  <link rel="alternate" hreflang="zh-CN" href="https://lin-community.github.io/grpc/zh/">
+  <link rel="alternate" hreflang="x-default" href="https://lin-community.github.io/grpc/">
+  <link rel="alternate" type="text/plain" title="LLMs.txt" href="../llms.txt">
+  <meta property="og:type" content="website">
+  <meta property="og:site_name" content="grpc · Lin 编程语言">
+  <meta property="og:title" content="grpc 0.2.11 · 面向 Lin 编程语言的纯 Lin HTTP/2、HPACK 与 gRPC 库">
+  <meta property="og:description" content="RFC 9113 HTTP/2（64KB 帧 16.21 GB/s）、RFC 7541 HPACK（1.1 us）、gRPC 1KB 编解码（920.6 ns）与强制 ALPN h2 的纯 Lin TLS 1.3，零 FFI。">
+  <meta property="og:url" content="https://lin-community.github.io/grpc/zh/">
+  <meta property="og:image" content="https://lin-community.github.io/grpc/assets/og-card.png">
+  <meta property="og:image:width" content="1200">
+  <meta property="og:image:height" content="630">
+  <meta property="og:locale" content="zh_CN">
+  <meta property="og:locale:alternate" content="en_US">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="grpc 0.2.11 · Lin 编程语言纯 Lin HTTP/2、HPACK 与 gRPC 协议栈">
+  <meta name="twitter:description" content="100% 纯 Lin（零 FFI）实现的 RFC 9113 HTTP/2、RFC 7541 HPACK（含哈夫曼编解码）与 gRPC 客户端/服务端库。">
+  <meta name="twitter:image" content="https://lin-community.github.io/grpc/assets/og-card.png">
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@type": "SoftwareSourceCode",
+    "name": "lin-community/grpc",
+    "alternateName": "grpc for Lin Programming Language",
+    "inLanguage": "zh-CN",
+    "programmingLanguage": "Lin",
+    "license": "https://www.apache.org/licenses/LICENSE-2.0",
+    "softwareVersion": "0.2.11",
+    "codeRepository": "https://github.com/lin-community/grpc",
+    "url": "https://lin-community.github.io/grpc/",
+    "description": "纯 Lin 实现的 RFC 9113 HTTP/2、RFC 7541 HPACK（含哈夫曼编解码）与 gRPC 客户端/服务端库（支持 h2c 与 ALPN h2 TLS 1.3）。"
+  }
+  </script>
+  <link rel="icon" type="image/svg+xml" href="../assets/logo.svg">
+  <link rel="preload" href="../assets/InterVariable.woff2" as="font" type="font/woff2" crossorigin>
+  <script>
+    (() => {
+      const root = document.documentElement;
+      let theme = matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
+      try {
+        const saved = localStorage.getItem("lin-doc-theme");
+        if (saved === "light" || saved === "dark") theme = saved;
+      } catch {}
+      root.dataset.theme = theme;
+    })();
+  </script>
+  <link rel="stylesheet" href="../index.css">
+</head>
+<body>
+  <svg hidden aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
+    <symbol id="i-copy" viewBox="0 0 24 24"><path d="M9 10a1 1 0 0 1 1-1h10a1 1 0 0 1 1 1v10a1 1 0 0 1-1 1H10a1 1 0 0 1-1-1ZM5 15H4a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1h10a1 1 0 0 1 1 1v1"/></symbol>
+    <symbol id="i-tick" viewBox="0 0 24 24"><path d="m4 12 5 5 11-11"/></symbol>
+    <symbol id="i-sun" viewBox="0 0 24 24"><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5m11 11L19 19M5 19l1.5-1.5m11-11L19 5M17 12a5 5 0 1 1-10 0 5 5 0 0 1 10 0"/></symbol>
+    <symbol id="i-moon" viewBox="0 0 24 24"><path d="M20.5 14A9 9 0 0 1 10 3.5 9 9 0 1 0 20.5 14Z"/></symbol>
+    <symbol id="i-menu" viewBox="0 0 24 24"><path d="M3 6h18M3 12h18M3 18h18"/></symbol>
+    <symbol id="i-close" viewBox="0 0 24 24"><path d="M5 5l14 14M5 19 19 5"/></symbol>
+    <symbol id="i-lang" viewBox="0 0 24 24"><path d="M3 5h11M8 3v2m4 0C11 10 8 13 3 15m2-7c1 2.5 4 5 6.5 6M12 21l4.5-11 4.5 11m-7-4h5"/></symbol>
+    <symbol id="i-arrow" viewBox="0 0 24 24"><path d="M5 12h14m-6-6 6 6-6 6"/></symbol>
+    <symbol id="i-sliders" viewBox="0 0 24 24"><path d="M4 6h4m4 0h8M4 12h10m4 0h2M4 18h2m4 0h10"/><circle cx="10" cy="6" r="2"/><circle cx="16" cy="12" r="2"/><circle cx="8" cy="18" r="2"/></symbol>
+    <symbol id="i-book" viewBox="0 0 24 24"><path d="M12 6C10 4.5 6 4 2 5v14c4-1 8-.5 10 1 2-1.5 6-2 10-1V5c-4-1-8-.5-10 1Zm0 0v14"/></symbol>
+    <symbol id="i-code" viewBox="0 0 24 24"><path d="m8 6-6 6 6 6m8-12 6 6-6 6"/></symbol>
+    <symbol id="i-shield" viewBox="0 0 24 24"><path d="m12 3 9 4v5q0 6-9 10-9-4-9-10V7Zm-4 9 3 3 5-6"/></symbol>
+  </svg>
+
+  <a class="skip" href="#configurator">跳转到正文</a>
+
+  <header class="site-header">
+    <div class="container header-inner">
+      <a class="brand" href="#top">
+        <img class="brand-logo" src="../assets/logo.svg" width="32" height="32" alt="">
+        <span class="brand-word">grpc</span>
+        <span class="brand-ver">v0.2.11</span>
+      </a>
+      <nav class="main-nav" id="mainNav" aria-label="主导航">
+        <a href="#configurator">帧与传输配置</a>
+        <a href="#compliance">RFC 合规矩阵</a>
+        <a href="#architecture">帧结构与状态机</a>
+        <a href="#benchmarks">实测基准</a>
+        <a href="../vs/grpc-go-tonic-connect/">竞品对比</a>
+        <a href="../guides/http2-streaming-and-mtls/">实战指南</a>
+        <a href="../llms.txt">llms.txt</a>
+      </nav>
+      <div class="header-actions">
+        <button class="lang-btn" id="langBtn" type="button" aria-label="Switch to English">
+          <svg class="icon" aria-hidden="true"><use href="#i-lang"></use></svg>
+          <span>EN</span>
+        </button>
+        <button class="icon-btn" id="themeBtn" type="button" aria-label="切换浅色或暗黑主题">
+          <svg class="icon icon-moon" aria-hidden="true"><use href="#i-moon"></use></svg>
+          <svg class="icon icon-sun" aria-hidden="true"><use href="#i-sun"></use></svg>
+        </button>
+        <a class="icon-btn github-btn" href="https://github.com/lin-community/grpc" target="_blank" rel="noopener noreferrer" aria-label="GitHub 仓库" title="GitHub">
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+            <path d="M12 2C6.477 2 2 6.484 2 12.017c0 4.425 2.865 8.18 6.839 9.504.5.092.682-.217.682-.483 0-.237-.008-.868-.013-1.703-2.782.605-3.369-1.343-3.369-1.343-.454-1.158-1.11-1.466-1.11-1.466-.908-.62.069-.608.069-.608 1.003.07 1.53 1.032 1.53 1.032.892 1.53 2.341 1.088 2.91.832.092-.647.35-1.088.636-1.338-2.22-.253-4.555-1.113-4.555-4.951 0-1.093.39-1.988 1.029-2.688-.103-.253-.446-1.272.098-2.65 0 0 .84-.27 2.75 1.026A9.564 9.564 0 0 1 12 6.844a9.59 9.59 0 0 1 2.504.337c1.909-1.296 2.747-1.027 2.747-1.027.546 1.379.202 2.398.1 2.651.64.7 1.028 1.595 1.028 2.688 0 3.848-2.339 4.695-4.566 4.943.359.309.678.92.678 1.855 0 1.338-.012 2.419-.012 2.747 0 .268.18.58.688.482A10.019 10.019 0 0 0 22 12.017C22 6.484 17.522 2 12 2Z"/>
+          </svg>
+        </a>
+        <button class="icon-btn menu-btn" id="menuBtn" type="button" aria-label="展开导航菜单" aria-expanded="false" aria-controls="mainNav">
+          <svg class="icon icon-menu" aria-hidden="true"><use href="#i-menu"></use></svg>
+          <svg class="icon icon-close" aria-hidden="true"><use href="#i-close"></use></svg>
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <main id="top">
+    <!-- HERO -->
+    <section class="hero" aria-labelledby="heroTitle">
+      <div class="hero-backdrop" aria-hidden="true">
+        <div class="hero-grid"></div>
+        <div class="hero-aura"></div>
+        <div class="hero-rail"></div>
+      </div>
+
+      <div class="container hero-inner">
+        <div class="hero-copy">
+          <div class="badge-row">
+            <span class="pill pill-pure">
+              <span class="pulse-dot" aria-hidden="true"></span>
+              <span>v0.2.11 &middot; 100% 纯 Lin [pure] &middot; 零 FFI</span>
+            </span>
+            <span class="pill">Lin &ge; 0.22.0 &middot; Apache-2.0</span>
+          </div>
+
+          <h1 id="heroTitle">纯 Lin RFC 9113 HTTP/2、HPACK 与 gRPC 协议栈</h1>
+
+          <p class="hero-lead">
+            面向 Lin 编程语言（Lin Programming Language）的纯 Lin 协议实现：完整支持 RFC 9113 HTTP/2 多路复用帧、RFC 7541 HPACK 12-bit 双符号 <code>@NoGC</code> 哈夫曼编解码，以及基于 <code>h2c</code> 或强制 ALPN <code>&quot;h2&quot;</code> TLS 1.3 的 gRPC 客户端与服务端。唯一依赖为纯 Lin <code>lin-community/tls &ge; 0.5.2</code>。
+          </p>
+
+          <div class="hero-actions">
+            <a class="btn primary" href="#configurator">
+              <svg class="icon" aria-hidden="true"><use href="#i-sliders"></use></svg>
+              <span>交互式协议帧配置</span>
+            </a>
+            <a class="btn secondary-lg" href="../guides/http2-streaming-and-mtls/">
+              <svg class="icon" aria-hidden="true"><use href="#i-book"></use></svg>
+              <span>流式传输与 mTLS 指南</span>
+            </a>
+            <button class="cmd-chip" type="button" data-copy='"lin-community/grpc" = "0.2.11"' aria-label="复制依赖配置">
+              <span class="prompt">+</span>
+              <code>&quot;lin-community/grpc&quot; = &quot;0.2.11&quot;</code>
+              <span class="cmd-copy-state" aria-hidden="true">
+                <svg class="icon icon-copy"><use href="#i-copy"></use></svg>
+                <svg class="icon icon-tick"><use href="#i-tick"></use></svg>
+              </span>
+            </button>
+          </div>
+
+          <div class="kpi-strip" aria-label="核心实测性能指标">
+            <div class="kpi-pill">
+              <strong class="kpi-num kpi-cyan">16.21 GB/s</strong>
+              <span class="kpi-label">HTTP/2 64 KB 帧编解码 (3.8 us)</span>
+            </div>
+            <div class="kpi-pill">
+              <strong class="kpi-num kpi-teal">104.8 MB/s</strong>
+              <span class="kpi-label">HPACK 请求头编解码 (1.1 us)</span>
+            </div>
+            <div class="kpi-pill">
+              <strong class="kpi-num kpi-blue">920.6 ns</strong>
+              <span class="kpi-label">gRPC 1 KB 帧 (1.04 GB/s)</span>
+            </div>
+            <div class="kpi-pill">
+              <strong class="kpi-num kpi-amber">0 B / 0a</strong>
+              <span class="kpi-label">明文 1 KB 往返 (29.1 us)</span>
+            </div>
+          </div>
+        </div>
+
+        <div class="hero-preview">
+          <div class="code-window hero-code-card">
+            <div class="window-head">
+              <div class="window-dots" aria-hidden="true"><i></i><i></i><i></i></div>
+              <div class="window-tabs" role="tablist" aria-label="Lin gRPC 真实代码示例">
+                <button type="button" class="win-tab active" role="tab" aria-selected="true" data-hero-tab="quickstart">快速上手</button>
+                <button type="button" class="win-tab" role="tab" aria-selected="false" data-hero-tab="tls">TLS 1.3 h2</button>
+                <button type="button" class="win-tab" role="tab" aria-selected="false" data-hero-tab="stream">流式与批量</button>
+                <button type="button" class="win-tab" role="tab" aria-selected="false" data-hero-tab="hpack">HPACK 线协议</button>
+              </div>
+              <button class="copy-btn" id="heroCopyBtn" type="button">
+                <svg class="icon icon-copy" aria-hidden="true"><use href="#i-copy"></use></svg>
+                <svg class="icon icon-tick" aria-hidden="true"><use href="#i-tick"></use></svg>
+                <span>复制</span>
+              </button>
+            </div>
+            <pre class="code-body" id="heroCode" tabindex="0"><code></code></pre>
+            <div class="window-foot">
+              <span class="foot-tag" id="heroFootTag">h2c &middot; Unary RPC + Metadata</span>
+              <a class="foot-link" href="../guides/http2-streaming-and-mtls/">
+                <span>查看完整 TLS 与流式指南</span>
+                <svg class="icon" aria-hidden="true"><use href="#i-arrow"></use></svg>
+              </a>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- INTERACTIVE PROTOCOL PROOF BLOCK -->
+    <section id="configurator" class="section alternate" aria-labelledby="cfgTitle">
+      <div class="container">
+        <div class="section-head">
+          <div>
+            <span class="eyebrow">交互式协议证明块</span>
+            <h2 id="cfgTitle">HTTP/2 + gRPC 帧与传输配置器</h2>
+            <p class="section-sub">自由切换传输安全模式、RPC 调用模型、RFC 7541 哈夫曼压缩、流控窗口与 <code>grpc-timeout</code> 超时，实时生成准确的线协议帧序与可运行 Lin <code>grpc 0.2.11</code> 代码片段。</p>
+          </div>
+        </div>
+
+        <div class="cfg-layout">
+          <div class="cfg-panel">
+            <div>
+              <div class="cfg-group-label">1. 传输安全模式</div>
+              <div class="opt-grid" role="group" aria-label="传输安全模式">
+                <button type="button" class="opt-btn" data-cfg-transport="h2c" aria-pressed="false">
+                  <strong>h2c</strong>
+                  <span>明文先验 HTTP/2</span>
+                </button>
+                <button type="button" class="opt-btn active" data-cfg-transport="tls" aria-pressed="true">
+                  <strong>TLS 1.3 h2</strong>
+                  <span>强制 ALPN &quot;h2&quot;</span>
+                </button>
+                <button type="button" class="opt-btn" data-cfg-transport="mtls" aria-pressed="false">
+                  <strong>mTLS 1.3</strong>
+                  <span>BindTls 双向认证</span>
+                </button>
+              </div>
+            </div>
+
+            <div>
+              <div class="cfg-group-label">2. RPC 调用模式</div>
+              <div class="opt-grid cols-2" role="group" aria-label="RPC 模式">
+                <button type="button" class="opt-btn active" data-cfg-mode="unary" aria-pressed="true">
+                  <strong>Unary</strong>
+                  <span>单请求 &rarr; 单响应</span>
+                </button>
+                <button type="button" class="opt-btn" data-cfg-mode="server" aria-pressed="false">
+                  <strong>Server Streaming</strong>
+                  <span>单请求 &rarr; 多 LPM 帧</span>
+                </button>
+                <button type="button" class="opt-btn" data-cfg-mode="client" aria-pressed="false">
+                  <strong>Client Streaming</strong>
+                  <span>多 LPM 帧 &rarr; 单响应</span>
+                </button>
+                <button type="button" class="opt-btn" data-cfg-mode="bidi" aria-pressed="false">
+                  <strong>Bidirectional</strong>
+                  <span>H2Conn 全双工双向流</span>
+                </button>
+              </div>
+            </div>
+
+            <div class="toggle-row">
+              <div>
+                <strong>RFC 7541 HPACK 哈夫曼压缩</strong>
+                <span>12-bit 双符号 <code>@NoGC</code> 规范哈夫曼解码（256 符号 + 严格 EOS/填充校验）</span>
+              </div>
+              <button type="button" class="switch-btn active" id="cfgHuffmanBtn" aria-pressed="true">已开启 (H=1)</button>
+            </div>
+
+            <div>
+              <div class="cfg-group-label">3. 流控窗口大小 (RFC 9113 &sect;6.9)</div>
+              <div class="opt-grid" role="group" aria-label="流控窗口">
+                <button type="button" class="opt-btn active" data-cfg-window="65535" aria-pressed="true">
+                  <strong>65,535 B</strong>
+                  <span>RFC 默认窗口</span>
+                </button>
+                <button type="button" class="opt-btn" data-cfg-window="262144" aria-pressed="false">
+                  <strong>256 KiB</strong>
+                  <span>发送 WINDOW_UPDATE</span>
+                </button>
+                <button type="button" class="opt-btn" data-cfg-window="1048576" aria-pressed="false">
+                  <strong>1 MiB</strong>
+                  <span>高带宽延迟积链路</span>
+                </button>
+              </div>
+            </div>
+
+            <div>
+              <div class="cfg-group-label">4. 超时截止时间 (<code>grpc-timeout</code>)</div>
+              <div class="opt-grid cols-4" role="group" aria-label="超时配置">
+                <button type="button" class="opt-btn" data-cfg-timeout="" aria-pressed="false"><strong>无</strong><span>0 ns</span></button>
+                <button type="button" class="opt-btn" data-cfg-timeout="500m" aria-pressed="false"><strong>500m</strong><span>500 ms</span></button>
+                <button type="button" class="opt-btn active" data-cfg-timeout="5S" aria-pressed="true"><strong>5S</strong><span>5 秒</span></button>
+                <button type="button" class="opt-btn" data-cfg-timeout="30S" aria-pressed="false"><strong>30S</strong><span>30 秒</span></button>
+              </div>
+            </div>
+          </div>
+
+          <div class="cfg-output">
+            <div class="wire-card">
+              <div class="wire-head">
+                <strong>实时线协议帧序拆解</strong>
+                <span class="wire-badge" id="wireBadge">TLS &middot; 65,535 B &middot; Huffman</span>
+              </div>
+              <div class="wire-frames" id="wireFrames"></div>
+              <p class="wire-note" id="wireNote"></p>
+            </div>
+
+            <div class="code-window compact">
+              <div class="window-head">
+                <div class="window-dots" aria-hidden="true"><i></i><i></i><i></i></div>
+                <div class="window-tabs" role="tablist" aria-label="代码端切换">
+                  <button type="button" class="win-tab active" role="tab" aria-selected="true" data-cfg-side="client">客户端 (Lin)</button>
+                  <button type="button" class="win-tab" role="tab" aria-selected="false" data-cfg-side="server">服务端 (Lin)</button>
+                </div>
+                <button class="copy-btn" id="cfgCopyBtn" type="button">
+                  <svg class="icon icon-copy" aria-hidden="true"><use href="#i-copy"></use></svg>
+                  <svg class="icon icon-tick" aria-hidden="true"><use href="#i-tick"></use></svg>
+                  <span>复制</span>
+                </button>
+              </div>
+              <pre class="code-body" id="cfgCode" tabindex="0"><code></code></pre>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- RFC COMPLIANCE MATRIX -->
+    <section id="compliance" class="section" aria-labelledby="compTitle">
+      <div class="container">
+        <div class="section-head">
+          <div>
+            <span class="eyebrow">协议规范覆盖度</span>
+            <h2 id="compTitle">RFC 9113、RFC 7541 与 gRPC 合规矩阵</h2>
+            <p class="section-sub">线协议编解码模块可在全目标平台编译，网络传输通过 <code>@file:When(BuildTarget.HAS_NET)</code> 条件门控，仅依赖纯 Lin <code>lin-community/tls</code>。</p>
+          </div>
+          <span class="pill pill-pure">零 FFI &middot; 零 @Extern &middot; 零 @Link</span>
+        </div>
+
+        <div class="matrix-grid">
+          <article class="proto-card">
+            <div class="proto-top">
+              <span class="rfc-tag">RFC 7541</span>
+              <span class="pill">附录 C.1&ndash;C.6 逐字节通过</span>
+            </div>
+            <h3>HPACK 请求头压缩</h3>
+            <p>完整状态化编解码器，逐字节通过 RFC 7541 Appendix C.1&ndash;C.6 官方测试向量验证。</p>
+            <ul class="check-list">
+              <li>61 项缓存静态表 + FIFO 动态表（默认 4,096 B，严格遵循 &sect;4.1 的 32 B 条目开销与淘汰规则）</li>
+              <li><code>N</code>-bit 前缀整数编解码（<code>EncodePrefixInt</code> / <code>DecodePrefixInt</code>）</li>
+              <li><code>@NoGC</code> 12-bit 双符号规范哈夫曼编解码，严格校验 EOS 与高位填充</li>
+              <li>完整支持索引表示、增量/不索引/永不索引字面量与动态表大小更新</li>
+            </ul>
+          </article>
+
+          <article class="proto-card">
+            <div class="proto-top">
+              <span class="rfc-tag teal">RFC 9113</span>
+              <span class="pill">单次 writev(2) 合并发送</span>
+            </div>
+            <h3>HTTP/2 多路复用帧层</h3>
+            <p>零分配 <code>Slice[U8]</code> 编解码、无堆分配位掩码请求头校验、连接/流级流控与高吞吐事件循环。</p>
+            <ul class="check-list">
+              <li>完整帧类型：<code>DATA</code>、<code>HEADERS</code>、<code>PRIORITY</code>、<code>RST_STREAM</code>、<code>SETTINGS</code>+ACK、<code>PING</code>+ACK、<code>GOAWAY</code>、<code>WINDOW_UPDATE</code>、<code>CONTINUATION</code></li>
+              <li>自动剥离 <code>PADDED</code> / <code>PRIORITY</code> 字段并重组 <code>CONTINUATION</code>，内置反 DoS 上限</li>
+              <li>默认 65,535 B 窗口与自动 <code>WINDOW_UPDATE</code>，单次 <code>writev(2)</code> 合并 <code>HEADERS+DATA+TRAILERS</code></li>
+              <li>统一 <code>Transport</code>（<code>Plain(TcpStream) | Tls(TlsStream)</code>）与读缓冲头偏移压缩</li>
+            </ul>
+          </article>
+
+          <article class="proto-card">
+            <div class="proto-top">
+              <span class="rfc-tag amber">gRPC over H2</span>
+              <span class="pill">TLS 1.3 ALPN &quot;h2&quot;</span>
+            </div>
+            <h3>gRPC 客户端、服务端与安全策略</h3>
+            <p>直接面向原始字节载荷（<code>List[U8]</code>），与 <code>protobuf</code> 的 <code>EncodeProto()</code> / <code>DecodeProto()</code> 无缝衔接。</p>
+            <ul class="check-list">
+              <li>5 字节长度前缀帧（1B 压缩标志 + 4B 大端长度 + 载荷），默认 4 MiB 上限（<code>ResourceExhausted</code>）</li>
+              <li>全部 17 个标准 <code>GrpcStatus</code> 状态码（<code>0..16</code>）、HTTP 状态映射、<code>grpc-message</code> 百分号编码与 <code>grpc-timeout</code></li>
+              <li>多值 ASCII 与 Base64 <code>-bin</code> <code>Metadata</code>、Trailers-Only 错误响应、O(1) 路由分发</li>
+              <li>默认启用完整证书链与主机名校验，握手/ALPN 失败绝不静默降级为明文</li>
+            </ul>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <!-- ARCHITECTURE & FRAME FSM -->
+    <section id="architecture" class="section alternate" aria-labelledby="archTitle">
+      <div class="container">
+        <div class="section-head">
+          <div>
+            <span class="eyebrow">线协议结构与分层设计</span>
+            <h2 id="archTitle">HTTP/2 帧头布局、流状态机与模块化源码</h2>
+            <p class="section-sub">清晰的四层无环拆分：纯编解码层与网络会话层彻底解耦，便于安全审计与多目标复用。</p>
+          </div>
+        </div>
+
+        <div class="diagram-grid">
+          <div class="diagram-panel">
+            <h3>RFC 9113 9 字节帧头 + gRPC 5 字节长度前缀</h3>
+            <p class="sub">基于零拷贝 <code>Slice[U8]</code> 解码（<code>DecodeH2FrameSliceAt</code>）与 <code>writev(2)</code> 向量化写入。</p>
+            <div class="byte-ruler" role="img" aria-label="9 字节 HTTP/2 帧头：24 位长度、8 位类型、8 位标志、1 位保留加 31 位流 ID">
+              <div class="byte-box"><b>24 bit</b><small>Length (3B)</small></div>
+              <div class="byte-box"><b>8 bit</b><small>Type (1B)</small></div>
+              <div class="byte-box"><b>8 bit</b><small>Flags (1B)</small></div>
+              <div class="byte-box"><b>R + 31 bit</b><small>Stream ID (4B)</small></div>
+            </div>
+            <div class="lpm-ruler" role="img" aria-label="5 字节 gRPC 长度前缀消息：1 字节标志、4 字节大端长度、载荷">
+              <div class="byte-box"><b>1 B 标志</b><small>0x00 未压缩</small></div>
+              <div class="byte-box"><b>4 B 大端长度</b><small>默认 &le; 4 MiB</small></div>
+              <div class="byte-box"><b>消息载荷 (List[U8])</b><small>Protobuf 或自定义字节流</small></div>
+            </div>
+          </div>
+
+          <div class="diagram-panel">
+            <h3>RFC 9113 &sect;5.1 流状态机 (<code>H2StreamState</code>)</h3>
+            <p class="sub">覆盖 <code>OnSendHeaders</code>、<code>OnRecvHeaders</code>、<code>OnSendData</code>、<code>OnRecvData</code> 与 <code>RST_STREAM</code> 严格状态校验。</p>
+            <div class="fsm-flow" role="img" aria-label="HTTP/2 流状态流转：Idle, Open, HalfClosedLocal, HalfClosedRemote, Closed">
+              <div class="fsm-node"><code>Idle</code><span>初始化</span></div>
+              <div class="fsm-node active"><code>Open</code><span>HEADERS</span></div>
+              <div class="fsm-node"><code>HalfClosedLocal</code><span>发 ES</span></div>
+              <div class="fsm-node"><code>HalfClosedRemote</code><span>收 ES</span></div>
+              <div class="fsm-node"><code>Closed</code><span>ES / RST</span></div>
+            </div>
+            <ul class="check-list">
+              <li>客户端奇数 31 位流 ID 递增分配（<code>1, 3, 5, ...</code> 直至 <code>2^31 - 1</code>）</li>
+              <li>内置 <code>H2_MAX_CONTINUATION_FRAMES</code> 与 <code>H2_MAX_HEADER_BLOCK_BYTES</code> 反 DoS 上限</li>
+              <li>无锁原子关闭标志，支持优雅 <code>GOAWAY(NO_ERROR)</code> 连接收尾</li>
+            </ul>
+          </div>
+        </div>
+
+        <div class="mod-strip">
+          <h3>纯 Lin 模块化源码结构</h3>
+          <div class="mod-layers">
+            <div class="mod-layer">
+              <span class="stage">L0 · HPACK</span>
+              <strong>RFC 7541 压缩层</strong>
+              <p>hpack · hpack_encoder · hpack_decoder · hpack_huffman</p>
+            </div>
+            <div class="mod-layer">
+              <span class="stage">L1 · HTTP/2 帧</span>
+              <strong>帧、状态机与流控</strong>
+              <p>http2 · http2_frames · http2_stream · http2_flow</p>
+            </div>
+            <div class="mod-layer">
+              <span class="stage">L2 · 网络与安全</span>
+              <strong>h2c 与 TLS 1.3 (h2)</strong>
+              <p>transport · http2_net · http2_session · http2_server · http2_raw</p>
+            </div>
+            <div class="mod-layer">
+              <span class="stage">L3 · gRPC 协议</span>
+              <strong>客户端、服务端与元数据</strong>
+              <p>grpc · grpc_codec · grpc_net</p>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- BENCHMARKS -->
+    <section id="benchmarks" class="section" aria-labelledby="benchTitle">
+      <div class="container">
+        <div class="section-head">
+          <div>
+            <span class="eyebrow">真实性能基准</span>
+            <h2 id="benchTitle">Apple Silicon 实测数据（Lin 0.22.0 --opt speed）</h2>
+            <p class="section-sub">以下全部数据均通过仓库内置基准 <code>lin bench --opt speed --time 100ms --samples 3 .</code> 实测采集，零 C FFI 包装开销。</p>
+          </div>
+        </div>
+
+        <div class="bench-kpi-grid">
+          <div class="bench-kpi">
+            <code>HTTP/2 64 KB 帧编解码</code>
+            <strong>3.8 us</strong>
+            <span><code>16.21 GB/s</code> 吞吐 &middot; <code>64.2 KB / 7a</code></span>
+          </div>
+          <div class="bench-kpi">
+            <code>HPACK 请求头编解码</code>
+            <strong>1.1 us</strong>
+            <span><code>104.8 MB/s</code> 吞吐 &middot; <code>387 B / 4a</code></span>
+          </div>
+          <div class="bench-kpi">
+            <code>gRPC 1 KB 消息帧</code>
+            <strong>920.6 ns</strong>
+            <span><code>1.04 GB/s</code> 吞吐 &middot; <code>2.4 KB / 6a</code></span>
+          </div>
+          <div class="bench-kpi">
+            <code>明文 1 KB 回环往返</code>
+            <strong>29.1 us</strong>
+            <span><code>67.1 MB/s</code> 吞吐 &middot; <code>0 B / 0a</code></span>
+          </div>
+        </div>
+
+        <div class="table-card">
+          <div class="table-wrap">
+            <table class="bench-table">
+              <thead>
+                <tr>
+                  <th scope="col">基准项</th>
+                  <th scope="col" class="num">0.2.11 中位数</th>
+                  <th scope="col" class="num">吞吐</th>
+                  <th scope="col" class="num">内存 / 分配</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <td><code>BenchGrpcHpackHuffmanRoundtrip4KB</code></td>
+                  <td class="num good">34.6 us</td>
+                  <td class="num">56.2 MB/s</td>
+                  <td class="num">8.8 KB / 5a</td>
+                </tr>
+                <tr>
+                  <td><code>BenchGrpcHttp2FrameEncodeDecode64KB</code></td>
+                  <td class="num good">3.8 us</td>
+                  <td class="num">16.21 GB/s</td>
+                  <td class="num">64.2 KB / 7a</td>
+                </tr>
+                <tr>
+                  <td><code>BenchGrpcHpackEncodeDecodeHeaders</code></td>
+                  <td class="num good">1.1 us</td>
+                  <td class="num">104.8 MB/s</td>
+                  <td class="num">387 B / 4a</td>
+                </tr>
+                <tr>
+                  <td><code>BenchGrpcMessageEncodeDecode1KB</code></td>
+                  <td class="num good">920.6 ns</td>
+                  <td class="num">1.04 GB/s</td>
+                  <td class="num">2.4 KB / 6a</td>
+                </tr>
+                <tr>
+                  <td><code>BenchTransportPlainRoundTrip1KB</code></td>
+                  <td class="num good">29.1 us</td>
+                  <td class="num">67.1 MB/s</td>
+                  <td class="num">0 B / 0a</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+          <div class="table-foot">
+            <span>压测说明：已在 macOS / Lin <code>0.22.0</code>（<code>--opt speed</code>）上完成 60s 并发回环压测与 <code>RST_STREAM</code>/超限/超时故障注入验证；24 小时 <code>x86_64-linux</code> 长稳压测尚未运行。</span>
+            <code>lin bench --opt speed --time 100ms --samples 3 .</code>
+          </div>
+        </div>
+
+        <div class="limits-grid">
+          <div class="limit-card sec">
+            <h3>传输安全保障</h3>
+            <ul class="check-list">
+              <li>基于纯 Lin <code>lin-community/tls &ge; 0.5.2</code>，默认执行完整 X.509 证书链与主机名校验。</li>
+              <li>客户端与服务端均强制协商 ALPN <code>&quot;h2&quot;</code>，缺失或不匹配时直接拒绝连接。</li>
+              <li>零静默降级：TLS 握手、证书校验或 ALPN 失败绝不回退为明文 <code>h2c</code>。</li>
+              <li>全部 TLS 配置项保持向后兼容默认明文值（<code>tlsEnabled = false</code>）。</li>
+            </ul>
+          </div>
+          <div class="limit-card warn">
+            <h3>已知边界说明（0.2.11）</h3>
+            <ul class="check-list">
+              <li>当对端发送窗口耗尽时，<code>H2Conn.SendData</code> 会同步等待 <code>WINDOW_UPDATE</code>。</li>
+              <li><code>H2Server.ServeConn</code>、<code>ServerStream</code> 与 <code>ClientStream</code> 采用内存全量缓冲（增量流式请直接使用 <code>H2Conn</code>）。</li>
+              <li><code>maxMessageSize</code> 在完整接收消息缓冲后执行校验；入站请求头仅受 <code>H2_MAX_HEADER_BLOCK_BYTES</code> 约束。</li>
+              <li>连接建立后的动态 <code>SetReadTimeoutMs</code>/<code>SetWriteTimeoutMs</code> 对明文 <code>h2c</code> 实时生效，TLS 超时在握手期应用。</li>
+            </ul>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- RESOURCES -->
+    <section id="resources" class="section alternate" aria-labelledby="resTitle">
+      <div class="container">
+        <div class="section-head">
+          <div>
+            <span class="eyebrow">延伸阅读与 AI 上下文</span>
+            <h2 id="resTitle">对比评测、实战指南与 llms.txt</h2>
+          </div>
+        </div>
+        <div class="resources-grid">
+          <article class="resource-card">
+            <div class="icon-badge"><svg class="icon"><use href="#i-shield"></use></svg></div>
+            <h3>对比 grpc-go、tonic 与 connect-go</h3>
+            <p>围绕零 FFI 边界、TLS 1.3 + ALPN 安全策略、流式语义、Protobuf 解耦与实测性能的客观技术对比。</p>
+            <div class="resource-actions">
+              <a class="text-link" href="../vs/grpc-go-tonic-connect/"><span>阅读英文对比页</span><svg class="icon" aria-hidden="true"><use href="#i-arrow"></use></svg></a>
+            </div>
+          </article>
+
+          <article class="resource-card">
+            <div class="icon-badge teal"><svg class="icon"><use href="#i-book"></use></svg></div>
+            <h3>HTTP/2 流式与 mTLS 实战指南</h3>
+            <p>深入实践 <code>UnaryBatch</code> 多路复用、流式 RPC、HPACK 哈夫曼压缩、<code>BindTls</code> 双向认证与超时/状态码处理。</p>
+            <div class="resource-actions">
+              <a class="text-link" href="../guides/http2-streaming-and-mtls/"><span>阅读实战指南</span><svg class="icon" aria-hidden="true"><use href="#i-arrow"></use></svg></a>
+            </div>
+          </article>
+
+          <article class="resource-card">
+            <div class="icon-badge amber"><svg class="icon"><use href="#i-code"></use></svg></div>
+            <h3>面向 AI 编程助手的 llms.txt</h3>
+            <p>结构化整理 <code>grpc 0.2.11</code> 公开 API、RFC 规范矩阵、真实基准数据与本地验证命令。</p>
+            <div class="resource-actions">
+              <a class="text-link" href="../llms.txt"><span>打开 llms.txt</span><svg class="icon" aria-hidden="true"><use href="#i-arrow"></use></svg></a>
+              <a class="text-link" href="../"><span>English Home</span><svg class="icon" aria-hidden="true"><use href="#i-arrow"></use></svg></a>
+            </div>
+          </article>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container footer-inner">
+      <a class="footer-brand" href="#top">
+        <img src="../assets/logo.svg" alt="" width="26" height="26">
+        <div>
+          <strong>lin-community/grpc 0.2.11</strong>
+          <span>100% 纯 Lin [pure] &middot; Apache-2.0 &middot; Lin 编程语言</span>
+        </div>
+      </a>
+      <nav class="footer-links" aria-label="页脚链接">
+        <a href="../">English</a>
+        <a href="../vs/grpc-go-tonic-connect/">竞品对比</a>
+        <a href="../guides/http2-streaming-and-mtls/">实战指南</a>
+        <a href="../llms.txt">llms.txt</a>
+        <a href="https://lin-community.github.io/grove/" target="_blank" rel="noopener noreferrer">Grove</a>
+        <a href="https://lin-community.github.io/arbor/" target="_blank" rel="noopener noreferrer">Arbor</a>
+        <a href="https://lin-community.github.io/acorn/" target="_blank" rel="noopener noreferrer">Acorn</a>
+        <a href="https://lin-community.github.io/tlcp/" target="_blank" rel="noopener noreferrer">TLCP</a>
+        <a href="https://lin-community.github.io/tls/" target="_blank" rel="noopener noreferrer">TLS</a>
+        <a href="https://github.com/linlang-dev/lin" target="_blank" rel="noopener noreferrer">linlang-dev/lin</a>
+        <a href="https://github.com/lin-community/grpc" target="_blank" rel="noopener noreferrer">GitHub</a>
+      </nav>
+    </div>
+  </footer>
+
+  <div class="toast" id="toast" role="status" aria-live="polite"></div>
+  <script src="../index.js"></script>
+</body>
+</html>

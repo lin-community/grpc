@@ -1,0 +1,273 @@
+<!doctype html>
+<html lang="en" data-base="../../" data-default-lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>HTTP/2 Streaming, HPACK &amp; mTLS Guide · grpc 0.2.11 for Lin Programming Language</title>
+  <meta name="description" content="Hands-on guide to RFC 9113 HTTP/2 multiplexing, RFC 7541 HPACK Huffman coding, unary and streaming gRPC, TLS 1.3 ALPN h2, mTLS, deadlines, and canonical status codes in the Lin Programming Language (Lin Lang).">
+  <link rel="canonical" href="https://lin-community.github.io/grpc/guides/http2-streaming-and-mtls/">
+  <link rel="alternate" hreflang="en" href="https://lin-community.github.io/grpc/guides/http2-streaming-and-mtls/">
+  <link rel="alternate" hreflang="x-default" href="https://lin-community.github.io/grpc/guides/http2-streaming-and-mtls/">
+  <link rel="alternate" type="text/plain" title="LLMs.txt" href="../../llms.txt">
+  <meta property="og:type" content="article">
+  <meta property="og:site_name" content="grpc · Lin Programming Language">
+  <meta property="og:title" content="HTTP/2 Streaming, HPACK &amp; mTLS Guide · Lin grpc 0.2.11">
+  <meta property="og:description" content="Configure HTTP/2 multiplexing, HPACK Huffman encoding, unary/streaming RPCs, TLS 1.3 ALPN h2, mTLS, and deadlines with lin-community/grpc 0.2.11.">
+  <meta property="og:url" content="https://lin-community.github.io/grpc/guides/http2-streaming-and-mtls/">
+  <meta property="og:image" content="https://lin-community.github.io/grpc/assets/og-card.png">
+  <meta property="og:image:width" content="1200">
+  <meta property="og:image:height" content="630">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="HTTP/2 Streaming, HPACK &amp; mTLS Guide · Lin Programming Language">
+  <meta name="twitter:description" content="Practical guide to pure-Lin HTTP/2, HPACK Huffman coding, gRPC streaming, TLS 1.3 ALPN h2, and mTLS.">
+  <meta name="twitter:image" content="https://lin-community.github.io/grpc/assets/og-card.png">
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@type": "TechArticle",
+    "headline": "HTTP/2 Streaming, HPACK & mTLS Guide for Lin grpc 0.2.11",
+    "description": "Hands-on guide to HTTP/2 multiplexing, HPACK Huffman coding, gRPC streaming, TLS 1.3 ALPN h2, mTLS, and deadlines in Lin.",
+    "url": "https://lin-community.github.io/grpc/guides/http2-streaming-and-mtls/",
+    "about": {
+      "@type": "SoftwareSourceCode",
+      "name": "lin-community/grpc",
+      "softwareVersion": "0.2.11",
+      "programmingLanguage": "Lin",
+      "license": "https://www.apache.org/licenses/LICENSE-2.0",
+      "codeRepository": "https://github.com/lin-community/grpc",
+      "url": "https://lin-community.github.io/grpc/"
+    }
+  }
+  </script>
+  <link rel="icon" type="image/svg+xml" href="../../assets/logo.svg">
+  <link rel="preload" href="../../assets/InterVariable.woff2" as="font" type="font/woff2" crossorigin>
+  <script>
+    (() => {
+      const root = document.documentElement;
+      let theme = matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
+      try {
+        const saved = localStorage.getItem("lin-doc-theme");
+        if (saved === "light" || saved === "dark") theme = saved;
+      } catch {}
+      root.dataset.theme = theme;
+    })();
+  </script>
+  <link rel="stylesheet" href="../../index.css">
+</head>
+<body>
+  <svg hidden aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
+    <symbol id="i-sun" viewBox="0 0 24 24"><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5m11 11L19 19M5 19l1.5-1.5m11-11L19 5M17 12a5 5 0 1 1-10 0 5 5 0 0 1 10 0"/></symbol>
+    <symbol id="i-moon" viewBox="0 0 24 24"><path d="M20.5 14A9 9 0 0 1 10 3.5 9 9 0 1 0 20.5 14Z"/></symbol>
+    <symbol id="i-lang" viewBox="0 0 24 24"><path d="M3 5h11M8 3v2m4 0C11 10 8 13 3 15m2-7c1 2.5 4 5 6.5 6M12 21l4.5-11 4.5 11m-7-4h5"/></symbol>
+  </svg>
+
+  <header class="site-header">
+    <div class="container header-inner">
+      <a class="brand" href="../../">
+        <img class="brand-logo" src="../../assets/logo.svg" width="32" height="32" alt="">
+        <span class="brand-word">grpc</span>
+        <span class="brand-ver">v0.2.11</span>
+      </a>
+      <nav class="main-nav" aria-label="Primary">
+        <a href="../../">Home</a>
+        <a href="../../zh/">中文</a>
+        <a href="../../vs/grpc-go-tonic-connect/">vs Go / Rust</a>
+        <a href="../../llms.txt">llms.txt</a>
+      </nav>
+      <div class="header-actions">
+        <button class="lang-btn" id="langBtn" type="button" aria-label="Switch to Chinese">
+          <svg class="icon" aria-hidden="true"><use href="#i-lang"></use></svg>
+          <span>中文</span>
+        </button>
+        <button class="icon-btn" id="themeBtn" type="button" aria-label="Toggle theme">
+          <svg class="icon icon-moon" aria-hidden="true"><use href="#i-moon"></use></svg>
+          <svg class="icon icon-sun" aria-hidden="true"><use href="#i-sun"></use></svg>
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <main class="subpage-main">
+    <div class="container">
+      <article class="subpage-article">
+        <div class="subpage-crumb">
+          <a href="../../">grpc</a>
+          <span>/</span>
+          <span>Guides</span>
+        </div>
+
+        <h1>HTTP/2 Multiplexing, HPACK Huffman, Streaming &amp; mTLS</h1>
+        <p class="subpage-lead">
+          A practical walkthrough of <code>lin-community/grpc 0.2.11</code> in the <strong>Lin Programming Language</strong> — from installation and multiplexed streaming to RFC 7541 HPACK encoding, mandatory ALPN <code>&quot;h2&quot;</code> TLS 1.3, mTLS, and deadline enforcement.
+        </p>
+
+        <h2>1. Install &amp; Fetch Dependencies</h2>
+        <p>Add <code>lin-community/grpc</code> to your <code>lin.toml</code>. The pure-Lin <code>lin-community/tls &ge; 0.5.2</code> dependency resolves transitively via <code>lin fetch .</code>.</p>
+        <pre class="subpage-pre"><code>[dependencies]
+"lin-community/grpc" = "0.2.11"</code></pre>
+
+        <h2>2. Unary, Server Streaming, Client Streaming &amp; Multiplexed Batch</h2>
+        <p>
+          <code>GrpcServer</code> routes handlers in O(1) via an internal route map and supports unary, server-streaming, and client-streaming registrations over the same HTTP/2 listener:
+        </p>
+        <pre class="subpage-pre"><code>import grpc
+
+fun SetupServer() -> grpc.GrpcServer ! grpc.GrpcError {
+  var srv = try grpc.GrpcServer.Bind("127.0.0.1", 0)
+
+  // Unary RPC
+  srv.RegisterUnary("/demo.Greeter/SayHello", (req: grpc.GrpcRequest) => {
+    let name = grpc.BytesToString(req.payload)
+    grpc.GrpcResponse.Ok(grpc.StringToBytes("Hello, " + name + "!"))
+  })
+
+  // Server-streaming RPC (multiple 5-byte LPM frames in one stream)
+  srv.RegisterServerStream("/demo.Feed/Watch", (req: grpc.GrpcRequest) => {
+    grpc.GrpcResponse.OkStream([
+      grpc.StringToBytes("event-1"),
+      grpc.StringToBytes("event-2"),
+    ])
+  })
+
+  // Client-streaming RPC (reads req.messages)
+  srv.RegisterClientStream("/demo.Upload/Push", (req: grpc.GrpcRequest) => {
+    let count = req.messages.Len().ToString()
+    grpc.GrpcResponse.Ok(grpc.StringToBytes("received=" + count))
+  })
+
+  .Ok(srv)
+}</code></pre>
+
+        <p>On the client side, multiplex multiple unary RPCs concurrently over a single TCP connection with <code>UnaryBatch</code>, or invoke <code>ServerStream</code> / <code>ClientStream</code> directly:</p>
+        <pre class="subpage-pre"><code>var cli = try grpc.GrpcClient.Connect("127.0.0.1", port)
+defer { cli.Close() }
+
+// Concurrent HTTP/2 stream multiplexing (streams 1, 3, ...)
+let batch = try cli.UnaryBatch([
+  grpc.GrpcRequest.Unary("/demo.Greeter/SayHello", grpc.StringToBytes("A"), grpc.Metadata.New()),
+  grpc.GrpcRequest.Unary("/demo.Greeter/SayHello", grpc.StringToBytes("B"), grpc.Metadata.New()),
+])
+
+// Server-streaming &amp; client-streaming
+let events = try cli.ServerStream("/demo.Feed/Watch", [], grpc.Metadata.New())
+let upload = try cli.ClientStream("/demo.Upload/Push", [
+  grpc.StringToBytes("chunk-1"),
+  grpc.StringToBytes("chunk-2"),
+], grpc.Metadata.New())</code></pre>
+
+        <div class="subpage-callout">
+          <strong>Buffered vs Incremental Streaming</strong>
+          High-level <code>ServerStream</code> and <code>ClientStream</code> buffer complete streams in memory before returning. For incremental or full-duplex bidirectional streaming, drive <code>H2Conn.OpenStream</code>, <code>SendData</code>, and <code>ReadEvent</code> directly.
+        </div>
+
+        <h2>3. TLS 1.3 with Mandatory ALPN <code>&quot;h2&quot;</code> &amp; Mutual TLS (mTLS)</h2>
+        <p>
+          Standard server-authenticated TLS 1.3 is enabled via <code>GrpcClientOptions</code> and <code>GrpcServerOptions</code>. Both sides require ALPN <code>&quot;h2&quot;</code>, verify the certificate chain and hostname by default, and never downgrade to plaintext on failure:
+        </p>
+        <pre class="subpage-pre"><code>// Client: TLS 1.3 + ALPN "h2"
+var cliOpts = grpc.GrpcClientOptions.Default()
+cliOpts.host = "api.example.com"
+cliOpts.port = 443
+cliOpts.tlsEnabled = true
+cliOpts.serverName = "api.example.com"
+// Optional custom/private CA PEM (empty uses system roots):
+// cliOpts.rootCaPem = caPem
+var cli = try grpc.GrpcClient.ConnectWithOptions(cliOpts)</code></pre>
+
+        <p>
+          For <strong>mutual TLS (mTLS)</strong>, pass a configured <code>tls.TlsServerConfig</code> directly to <code>GrpcServer.BindTls</code> with <code>requireClientAuth = true</code> and <code>clientRootCaPem</code>, and configure <code>clientCertPem</code>/<code>clientKeyPem</code> on the client&apos;s <code>tls.TlsClientConfig</code>:
+        </p>
+        <pre class="subpage-pre"><code>import grpc
+import tls
+
+// Server: mTLS via GrpcServer.BindTls
+var srvTls = try tls.TlsServerConfig.FromPem(serverCertPem, serverKeyPem)
+srvTls.alpnProtocols = ["h2"]
+srvTls.requireClientAuth = true
+srvTls.clientRootCaPem = clientCaPem
+var srv = try grpc.GrpcServer.BindTls("0.0.0.0", 50051, srvTls)
+
+// Client: mTLS via tls.TlsClient + H2Conn.ClientHandshakeTransport
+var cliTls = tls.TlsClientConfig.Default()
+cliTls.serverName = "api.example.com"
+cliTls.alpnProtocols = ["h2"]
+cliTls.clientCertPem = clientCertPem
+cliTls.clientKeyPem = clientKeyPem
+try cliTls.AddRootCaPem(serverCaPem)
+let tlsStream = try tls.TlsClient.Connect("api.example.com", 50051, cliTls)
+var h2Conn = try grpc.H2Conn.ClientHandshakeTransport(grpc.Transport.Tls(tlsStream))</code></pre>
+
+        <h2>4. RFC 7541 HPACK &amp; Huffman Wire Codecs</h2>
+        <p>
+          <code>HpackEncoder</code> enables 12-bit canonical Huffman compression and a 4,096-byte dynamic table by default, verified byte-for-byte against RFC 7541 Appendix C.1&ndash;C.6:
+        </p>
+        <pre class="subpage-pre"><code>var enc = grpc.HpackEncoder.New()
+var dec = grpc.HpackDecoder.New()
+
+let block = enc.Encode([
+  grpc.HpackHeader.New(":method", "POST"),
+  grpc.HpackHeader.New(":path", "/demo.Greeter/SayHello"),
+  grpc.HpackHeader.New("content-type", grpc.GRPC_CONTENT_TYPE),
+  grpc.HpackHeader.New("te", "trailers"),
+])
+let decoded = try dec.Decode(block)</code></pre>
+
+        <h2>5. Deadlines, Metadata &amp; Canonical Status Codes</h2>
+        <p>
+          Configure outgoing call deadlines with <code>SetTimeoutNs</code> or <code>GrpcClientOptions.defaultTimeoutNs</code> (formatted as RFC-compliant <code>grpc-timeout</code> units <code>H/M/S/m/u/n</code>). Return structured errors with any of the 17 canonical <code>GrpcStatus</code> codes (encoded as Trailers-Only responses when no body is sent):
+        </p>
+        <pre class="subpage-pre"><code>// Client timeout + ASCII &amp; binary (-bin) metadata
+cli.SetTimeoutNs(5_000_000_000) // grpc-timeout: 5S
+var md = grpc.Metadata.New()
+md.Set("x-request-id", "req-042")
+md.SetBin("trace-bin", [0xDEu8, 0xADu8, 0xBEu8, 0xEFu8])
+
+// Server Trailers-Only error response
+var trailers = grpc.Metadata.New()
+trailers.Set("x-reason", "quota-exceeded")
+let errResp = grpc.GrpcResponse.ErrorWithTrailers(
+  .ResourceExhausted, "rate limit exceeded", trailers
+)</code></pre>
+
+        <h2>6. Local Verification &amp; Benchmarking</h2>
+        <p>Run the full quality gate and benchmark suite locally inside the <code>grpc</code> repository:</p>
+        <pre class="subpage-pre"><code>lin fmt --check .
+lin check --deny-warnings --include-tests .
+lin test --no-cache .
+lin test --no-cache --opt speed .
+lin test --no-cache --race .
+lin test --no-cache --ubsan .
+lin bench --opt speed --time 100ms --samples 3 .</code></pre>
+      </article>
+    </div>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container footer-inner">
+      <a class="footer-brand" href="../../">
+        <img src="../../assets/logo.svg" alt="" width="26" height="26">
+        <div>
+          <strong>lin-community/grpc 0.2.11</strong>
+          <span>100% [pure] &middot; Apache-2.0 &middot; Lin Programming Language</span>
+        </div>
+      </a>
+      <nav class="footer-links" aria-label="Footer">
+        <a href="../../">Home</a>
+        <a href="../../zh/">中文</a>
+        <a href="../../vs/grpc-go-tonic-connect/">vs Go / Rust</a>
+        <a href="../../llms.txt">llms.txt</a>
+        <a href="https://lin-community.github.io/grove/" target="_blank" rel="noopener noreferrer">Grove</a>
+        <a href="https://lin-community.github.io/arbor/" target="_blank" rel="noopener noreferrer">Arbor</a>
+        <a href="https://lin-community.github.io/acorn/" target="_blank" rel="noopener noreferrer">Acorn</a>
+        <a href="https://lin-community.github.io/tlcp/" target="_blank" rel="noopener noreferrer">TLCP</a>
+        <a href="https://lin-community.github.io/tls/" target="_blank" rel="noopener noreferrer">TLS</a>
+        <a href="https://github.com/linlang-dev/lin" target="_blank" rel="noopener noreferrer">linlang-dev/lin</a>
+        <a href="https://github.com/lin-community/grpc" target="_blank" rel="noopener noreferrer">GitHub</a>
+      </nav>
+    </div>
+  </footer>
+
+  <div class="toast" id="toast" role="status" aria-live="polite"></div>
+  <script src="../../index.js"></script>
+</body>
+</html>

@@ -1,0 +1,260 @@
+<!doctype html>
+<html lang="en" data-base="../../" data-default-lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Lin grpc vs grpc-go, Rust tonic &amp; connect-go · Lin Programming Language</title>
+  <meta name="description" content="Honest engineering comparison of lin-community/grpc 0.2.11 for the Lin Programming Language (Lin Lang) against grpc-go, Rust tonic, and connect-go: pure-Lin zero FFI, RFC 9113/7541 wire codecs, TLS 1.3 ALPN h2, and streaming trade-offs.">
+  <link rel="canonical" href="https://lin-community.github.io/grpc/vs/grpc-go-tonic-connect/">
+  <link rel="alternate" hreflang="en" href="https://lin-community.github.io/grpc/vs/grpc-go-tonic-connect/">
+  <link rel="alternate" hreflang="x-default" href="https://lin-community.github.io/grpc/vs/grpc-go-tonic-connect/">
+  <link rel="alternate" type="text/plain" title="LLMs.txt" href="../../llms.txt">
+  <meta property="og:type" content="article">
+  <meta property="og:site_name" content="grpc · Lin Programming Language">
+  <meta property="og:title" content="Lin grpc 0.2.11 vs grpc-go, Rust tonic &amp; connect-go">
+  <meta property="og:description" content="Compare pure-Lin grpc 0.2.11 against grpc-go, tonic, and connect-go across FFI boundaries, wire framing, TLS 1.3 ALPN h2, and honest current limitations.">
+  <meta property="og:url" content="https://lin-community.github.io/grpc/vs/grpc-go-tonic-connect/">
+  <meta property="og:image" content="https://lin-community.github.io/grpc/assets/og-card.png">
+  <meta property="og:image:width" content="1200">
+  <meta property="og:image:height" content="630">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="Lin grpc 0.2.11 vs grpc-go, Rust tonic &amp; connect-go · Lin Lang">
+  <meta name="twitter:description" content="Objective architecture comparison of pure-Lin grpc 0.2.11 against grpc-go, Rust tonic, and connect-go.">
+  <meta name="twitter:image" content="https://lin-community.github.io/grpc/assets/og-card.png">
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@type": "TechArticle",
+    "headline": "Lin grpc 0.2.11 vs grpc-go, Rust tonic & connect-go",
+    "description": "Honest technical comparison of lin-community/grpc 0.2.11 for the Lin Programming Language against grpc-go, Rust tonic, and connect-go.",
+    "url": "https://lin-community.github.io/grpc/vs/grpc-go-tonic-connect/",
+    "about": {
+      "@type": "SoftwareSourceCode",
+      "name": "lin-community/grpc",
+      "softwareVersion": "0.2.11",
+      "programmingLanguage": "Lin",
+      "license": "https://www.apache.org/licenses/LICENSE-2.0",
+      "codeRepository": "https://github.com/lin-community/grpc",
+      "url": "https://lin-community.github.io/grpc/"
+    }
+  }
+  </script>
+  <link rel="icon" type="image/svg+xml" href="../../assets/logo.svg">
+  <link rel="preload" href="../../assets/InterVariable.woff2" as="font" type="font/woff2" crossorigin>
+  <script>
+    (() => {
+      const root = document.documentElement;
+      let theme = matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
+      try {
+        const saved = localStorage.getItem("lin-doc-theme");
+        if (saved === "light" || saved === "dark") theme = saved;
+      } catch {}
+      root.dataset.theme = theme;
+    })();
+  </script>
+  <link rel="stylesheet" href="../../index.css">
+</head>
+<body>
+  <svg hidden aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
+    <symbol id="i-sun" viewBox="0 0 24 24"><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5m11 11L19 19M5 19l1.5-1.5m11-11L19 5M17 12a5 5 0 1 1-10 0 5 5 0 0 1 10 0"/></symbol>
+    <symbol id="i-moon" viewBox="0 0 24 24"><path d="M20.5 14A9 9 0 0 1 10 3.5 9 9 0 1 0 20.5 14Z"/></symbol>
+    <symbol id="i-lang" viewBox="0 0 24 24"><path d="M3 5h11M8 3v2m4 0C11 10 8 13 3 15m2-7c1 2.5 4 5 6.5 6M12 21l4.5-11 4.5 11m-7-4h5"/></symbol>
+  </svg>
+
+  <header class="site-header">
+    <div class="container header-inner">
+      <a class="brand" href="../../">
+        <img class="brand-logo" src="../../assets/logo.svg" width="32" height="32" alt="">
+        <span class="brand-word">grpc</span>
+        <span class="brand-ver">v0.2.11</span>
+      </a>
+      <nav class="main-nav" aria-label="Primary">
+        <a href="../../">Home</a>
+        <a href="../../zh/">中文</a>
+        <a href="../../guides/http2-streaming-and-mtls/">Guide</a>
+        <a href="../../llms.txt">llms.txt</a>
+      </nav>
+      <div class="header-actions">
+        <button class="lang-btn" id="langBtn" type="button" aria-label="Switch to Chinese">
+          <svg class="icon" aria-hidden="true"><use href="#i-lang"></use></svg>
+          <span>中文</span>
+        </button>
+        <button class="icon-btn" id="themeBtn" type="button" aria-label="Toggle theme">
+          <svg class="icon icon-moon" aria-hidden="true"><use href="#i-moon"></use></svg>
+          <svg class="icon icon-sun" aria-hidden="true"><use href="#i-sun"></use></svg>
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <main class="subpage-main">
+    <div class="container">
+      <article class="subpage-article">
+        <div class="subpage-crumb">
+          <a href="../../">grpc</a>
+          <span>/</span>
+          <span>Comparison</span>
+        </div>
+
+        <h1>Lin <code>grpc</code> vs <code>grpc-go</code>, Rust <code>tonic</code> &amp; <code>connect-go</code></h1>
+        <p class="subpage-lead">
+          <code>lin-community/grpc 0.2.11</code> brings native RFC 9113 HTTP/2, RFC 7541 HPACK (with 12-bit canonical Huffman coding), and gRPC over <code>h2c</code> or TLS 1.3 (ALPN <code>&quot;h2&quot;</code>) to the <strong>Lin Programming Language</strong> with a single pure-Lin dependency (<code>lin-community/tls &ge; 0.5.2</code>). This comparison states what <code>grpc 0.2.11</code> delivers today and where mature Go/Rust stacks still lead.
+        </p>
+
+        <h2>Side-by-Side Architecture Matrix</h2>
+        <div class="subpage-table-wrap">
+          <table class="subpage-table">
+            <thead>
+              <tr>
+                <th>Dimension</th>
+                <th>Lin <code>grpc 0.2.11</code></th>
+                <th><code>grpc-go</code></th>
+                <th>Rust <code>tonic</code></th>
+                <th><code>connect-go</code></th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><strong>FFI &amp; Native Toolchain</strong></td>
+                <td><strong>100% <code>[pure]</code>, 0 FFI</strong>, 0 <code>@Extern</code>/<code>@Link</code>; only dep is pure-Lin <code>lin-community/tls</code></td>
+                <td>Pure Go stack (no cgo required by default)</td>
+                <td>Pure Rust with <code>rustls</code>, or C FFI when configured with OpenSSL</td>
+                <td>Pure Go over <code>net/http</code> + <code>x/net/http2</code></td>
+              </tr>
+              <tr>
+                <td><strong>HTTP/2 &amp; HPACK Stack</strong></td>
+                <td>Built-in RFC 9113 + RFC 7541 (Appendix C.1&ndash;C.6 verified) + <code>@NoGC</code> 12-bit 2-symbol Huffman</td>
+                <td>Custom internal HTTP/2 transport + <code>x/net/http2/hpack</code></td>
+                <td><code>hyper</code> + <code>h2</code> + <code>tower</code> middleware stack</td>
+                <td>Go stdlib <code>net/http</code> + <code>golang.org/x/net/http2</code></td>
+              </tr>
+              <tr>
+                <td><strong>TLS 1.3 &amp; ALPN</strong></td>
+                <td>TLS 1.3 + mandatory ALPN <code>&quot;h2&quot;</code>, strict chain/hostname checks, never downgrades; mTLS via <code>BindTls</code></td>
+                <td><code>crypto/tls</code> (TLS 1.2/1.3, mTLS, ALTS, pluggable credentials)</td>
+                <td><code>rustls</code> or <code>native-tls</code> (TLS 1.2/1.3, mTLS)</td>
+                <td><code>crypto/tls</code> (HTTP/1.1, HTTP/2, HTTP/3 via adapters)</td>
+              </tr>
+              <tr>
+                <td><strong>Payload Serialization</strong></td>
+                <td>Codec-agnostic raw <code>List[U8]</code>; pairs with <code>protobuf</code> (<code>EncodeProto()</code>/<code>DecodeProto()</code>)</td>
+                <td>Generated <code>protoc-gen-go-grpc</code> stubs + custom codecs</td>
+                <td><code>prost</code> compile-time codegen via <code>tonic-build</code></td>
+                <td><code>protoc-gen-connect-go</code> (Protobuf + JSON, Connect/gRPC/gRPC-Web)</td>
+              </tr>
+              <tr>
+                <td><strong>Streaming Semantics</strong></td>
+                <td>High-level <code>ServerStream</code> &amp; <code>ClientStream</code> buffer full streams in memory; incremental/bidi via <code>H2Conn</code></td>
+                <td>Full incremental flow-controlled unary, server, client &amp; bidi streams</td>
+                <td>Async <code>futures::Stream</code> incremental unary, server, client &amp; bidi streams</td>
+                <td>Incremental streaming over HTTP/2 (plus gRPC-Web / Connect protocols)</td>
+              </tr>
+              <tr>
+                <td><strong>Cross-Target Codec Reuse</strong></td>
+                <td>Wire codecs (<code>hpack</code>, <code>http2</code>, <code>grpc</code>) compile across all targets; net layer gated by <code>HAS_NET</code></td>
+                <td>Tied to Go runtime networking packages</td>
+                <td>Core codec crates separable from <code>tokio</code> transport</td>
+                <td>Tied to Go <code>net/http</code></td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+
+        <h2>Measured Lin <code>grpc 0.2.11</code> Baseline (Apple Silicon)</h2>
+        <p>
+          Rather than fabricating cross-language numbers from mismatched environments, here are the exact benchmarks measured in this repository with <code>lin bench --opt speed --time 100ms --samples 3 .</code> on Apple Silicon (<code>Lin 0.22.0</code>):
+        </p>
+        <div class="subpage-table-wrap">
+          <table class="subpage-table">
+            <thead>
+              <tr>
+                <th>Benchmark</th>
+                <th>Median</th>
+                <th>Throughput</th>
+                <th>B/op / allocs</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><code>BenchGrpcHttp2FrameEncodeDecode64KB</code></td>
+                <td><strong>3.8 us</strong></td>
+                <td><code>16.21 GB/s</code></td>
+                <td><code>64.2 KB / 7a</code></td>
+              </tr>
+              <tr>
+                <td><code>BenchGrpcHpackEncodeDecodeHeaders</code></td>
+                <td><strong>1.1 us</strong></td>
+                <td><code>104.8 MB/s</code></td>
+                <td><code>387 B / 4a</code></td>
+              </tr>
+              <tr>
+                <td><code>BenchGrpcMessageEncodeDecode1KB</code></td>
+                <td><strong>920.6 ns</strong></td>
+                <td><code>1.04 GB/s</code></td>
+                <td><code>2.4 KB / 6a</code></td>
+              </tr>
+              <tr>
+                <td><code>BenchGrpcHpackHuffmanRoundtrip4KB</code></td>
+                <td><strong>34.6 us</strong></td>
+                <td><code>56.2 MB/s</code></td>
+                <td><code>8.8 KB / 5a</code></td>
+              </tr>
+              <tr>
+                <td><code>BenchTransportPlainRoundTrip1KB</code></td>
+                <td><strong>29.1 us</strong></td>
+                <td><code>67.1 MB/s</code></td>
+                <td><code>0 B / 0a</code></td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+
+        <h2>When to Choose Lin <code>grpc</code></h2>
+        <ul>
+          <li><strong>All-Lin services with zero C/FFI attack surface</strong>: You want a single auditable pure-Lin dependency graph (<code>grpc</code> + <code>tls</code>) with zero <code>libssl</code>, <code>libgrpc</code>, or CMake build steps.</li>
+          <li><strong>Wire-level HTTP/2 &amp; HPACK control</strong>: You need reusable RFC 9113 frame codecs, stream state validation, flow control, or RFC 7541 Huffman encoding that also compile on non-networked targets.</li>
+          <li><strong>Schema flexibility</strong>: Operating on raw <code>List[U8]</code> payloads lets you pair with <code>lin-community/protobuf</code> or custom binary framing without mandatory codegen glue.</li>
+        </ul>
+
+        <div class="subpage-callout">
+          <strong>Honest Maturity &amp; Trade-Offs (v0.2.11)</strong>
+          If you require out-of-the-box xDS service mesh load balancing, gRPC-Web browser translation, generated <code>.proto</code> RPC stubs, or incremental backpressure-driven streaming inside the high-level server handler without dropping to <code>H2Conn</code>, <code>grpc-go</code>, <code>tonic</code>, and <code>connect-go</code> are more mature today. Additionally, while 60s concurrent macOS loopback stress and fault-injection tests pass on Lin <code>0.22.0</code>, a 24h <code>x86_64-linux</code> soak test has not yet been run.
+        </div>
+
+        <h2>Next Step</h2>
+        <p>
+          Ready to configure multiplexed HTTP/2 streams, HPACK Huffman encoding, and TLS 1.3 ALPN <code>&quot;h2&quot;</code> / mTLS? Continue to the <a class="text-link" href="../../guides/http2-streaming-and-mtls/">HTTP/2 Streaming &amp; mTLS Guide</a>.
+        </p>
+      </article>
+    </div>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container footer-inner">
+      <a class="footer-brand" href="../../">
+        <img src="../../assets/logo.svg" alt="" width="26" height="26">
+        <div>
+          <strong>lin-community/grpc 0.2.11</strong>
+          <span>100% [pure] &middot; Apache-2.0 &middot; Lin Programming Language</span>
+        </div>
+      </a>
+      <nav class="footer-links" aria-label="Footer">
+        <a href="../../">Home</a>
+        <a href="../../zh/">中文</a>
+        <a href="../../guides/http2-streaming-and-mtls/">Guide</a>
+        <a href="../../llms.txt">llms.txt</a>
+        <a href="https://lin-community.github.io/grove/" target="_blank" rel="noopener noreferrer">Grove</a>
+        <a href="https://lin-community.github.io/arbor/" target="_blank" rel="noopener noreferrer">Arbor</a>
+        <a href="https://lin-community.github.io/acorn/" target="_blank" rel="noopener noreferrer">Acorn</a>
+        <a href="https://lin-community.github.io/tlcp/" target="_blank" rel="noopener noreferrer">TLCP</a>
+        <a href="https://lin-community.github.io/tls/" target="_blank" rel="noopener noreferrer">TLS</a>
+        <a href="https://github.com/linlang-dev/lin" target="_blank" rel="noopener noreferrer">linlang-dev/lin</a>
+        <a href="https://github.com/lin-community/grpc" target="_blank" rel="noopener noreferrer">GitHub</a>
+      </nav>
+    </div>
+  </footer>
+
+  <div class="toast" id="toast" role="status" aria-live="polite"></div>
+  <script src="../../index.js"></script>
+</body>
+</html>
