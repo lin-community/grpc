@@ -1,0 +1,462 @@
+//! Bidirectional raw HTTP/2 stream handle (`H2RawStream`) with `io.Reader` / `io.Writer` adapters.
+
+@file:When(BuildTarget.HAS_NET)
+
+import std.io
+
+/// General-purpose bidirectional RFC 9113 HTTP/2 raw stream (no 5-byte `application/grpc` framing).
+///
+/// Supports simultaneous full-duplex `WriteData` / `ReadData`, response headers, and `SendTrailers`,
+/// strictly honoring RFC 9113 connection-level and stream-level `WINDOW_UPDATE` flow control.
+pub struct H2RawStream {
+	session: H2RawSession
+	pub streamId: U32
+	pub method: String
+	pub scheme: String
+	pub authority: String
+	pub path: String
+	pub headers: List[HpackHeader]
+}
+
+def H2RawStream {
+	/// Sends response `:status` and regular `headers` on a server-accepted raw stream.
+	pub fun SendResponseHeaders(var self, status: I64, headers: List[HpackHeader], endStream: Bool) -> Unit ! H2Error {
+		let allHeaders: List[HpackHeader] = List[HpackHeader].WithCapacity(1 + headers.Len())
+		allHeaders.Push(HpackHeader.New(":status", status.ToString()))
+		allHeaders.AppendAll(headers)
+		self.SendHeaders(allHeaders, endStream)
+	}
+
+	/// Sends raw HPACK `headers` on this stream with optional `END_STREAM`.
+	pub fun SendHeaders(var self, headers: List[HpackHeader], endStream: Bool) -> Unit ! H2Error {
+		let sid = self.streamId
+		if sid == 0u32 {
+			return .Err(.ProtocolError("HEADERS cannot be sent on stream 0"))
+		}
+		_ = try ValidateH2HeaderNames(headers)
+		let sess = self.session
+		sess.writeMu.With { w =>
+			if (*w).closed {
+				return .Err(.IoError("connection is closed"))
+			}
+			let nsRes: H2StreamState ! H2Error = sess.stateMu.With { st =>
+				if (*st).closed {
+					return .Err(.IoError("connection is closed"))
+				}
+				if let .Some(sb) = (*st).streams.Get(sid) {
+					if let .Some(code) = sb.rstCode {
+						return .Err(.RstStreamReceived(sid, code))
+					}
+				}
+				let curState = (*st).GetStreamState(sid)
+				let ns = try curState.OnSendHeaders(endStream)
+				(*st).flow.EnsureStream(sid)
+				.Ok(ns)
+			}
+			let nextState = try nsRes
+			_ = try (*w).SendHeadersFrames(sid, headers, endStream)
+			sess.stateMu.With { st =>
+				(*st).SetStreamState(sid, nextState)
+				if endStream {
+					if let .Some(existing) = (*st).streams.Get(sid) {
+						var sb = existing
+						sb.localEnded = true
+						(*st).streams.Set(sid, sb)
+					}
+				}
+			}
+			.Ok(.())
+		}
+	}
+
+	fun WriteEmptyData(self, endStream: Bool) -> Unit ! H2Error {
+		let sid = self.streamId
+		let sess = self.session
+		sess.writeMu.With { w =>
+			if (*w).closed {
+				return .Err(.IoError("connection is closed"))
+			}
+			let nsRes: H2StreamState ! H2Error = sess.stateMu.With { st =>
+				if (*st).closed {
+					return .Err(.IoError("connection is closed"))
+				}
+				if let .Some(sb) = (*st).streams.Get(sid) {
+					if let .Some(code) = sb.rstCode {
+						return .Err(.RstStreamReceived(sid, code))
+					}
+				}
+				let curState = (*st).GetStreamState(sid)
+				let ns = try curState.OnSendData(endStream)
+				(*st).flow.EnsureStream(sid)
+				.Ok(ns)
+			}
+			let nextState = try nsRes
+			if endStream {
+				_ = try (*w).SendFrame(H2Frame.Data(sid, [], true))
+			}
+			sess.stateMu.With { st =>
+				(*st).SetStreamState(sid, nextState)
+				if endStream {
+					if let .Some(existing) = (*st).streams.Get(sid) {
+						var sb = existing
+						sb.localEnded = true
+						(*st).streams.Set(sid, sb)
+					}
+				}
+			}
+			.Ok(.())
+		}
+	}
+
+	fun WaitForSendWindow(self) -> Unit ! H2Error {
+		let sid = self.streamId
+		let sess = self.session
+		for {
+			let waitStep: H2WriteWaitStep ! H2Error = sess.stateMu.With { st =>
+				if (*st).closed {
+					return .Err(.IoError("connection is closed"))
+				}
+				if let .Some(sb) = (*st).streams.Get(sid) {
+					if let .Some(code) = sb.rstCode {
+						return .Err(.RstStreamReceived(sid, code))
+					}
+					if (*st).flow.AvailableSendWindow(sid) > 0 {
+						return .Ok(.CanSend)
+					}
+					if let .Some(ga) = (*st).goAway {
+						return .Err(.GoAwayReceived(ga.lastStreamId, ga.errorCode, ga.debugData))
+					}
+					if let .Some(err) = (*st).connError {
+						return .Err(err)
+					}
+					return .Ok(.Wait(sb.writeWake))
+				}
+				.Err(.StreamClosed(sid))
+			}
+			match try waitStep {
+				.CanSend => return .Ok(.())
+				.Wait(wch) => {
+					_ = wch.RecvTimeoutMs(50)
+				}
+			}
+		}
+		.Ok(.())
+	}
+
+	fun SendNextDataChunk(self, payload: List[U8], offset: I64, endStream: Bool) -> I64 ! H2Error {
+		let sid = self.streamId
+		let sess = self.session
+		let total = payload.Len()
+		sess.writeMu.With { w =>
+			if (*w).closed {
+				return .Err(.IoError("connection is closed"))
+			}
+			let maxFrag = if (*w).peerMaxFrameSize > 0 {
+				(*w).peerMaxFrameSize
+			} else {
+				H2_DEFAULT_MAX_FRAME_SIZE
+			}
+			let planRes: struct(I64, Bool, H2StreamState) ! H2Error = sess.stateMu.With { st =>
+				if (*st).closed {
+					return .Err(.IoError("connection is closed"))
+				}
+				if let .Some(sb) = (*st).streams.Get(sid) {
+					if let .Some(code) = sb.rstCode {
+						return .Err(.RstStreamReceived(sid, code))
+					}
+				} else {
+					return .Err(.StreamClosed(sid))
+				}
+				let avail = (*st).flow.AvailableSendWindow(sid)
+				if avail <= 0 {
+					return .Ok(.(0, false, .Open))
+				}
+				let rem = total - offset
+				var chunkLen = rem
+				if chunkLen > maxFrag {
+					chunkLen = maxFrag
+				}
+				if chunkLen > avail {
+					chunkLen = avail
+				}
+				let isLast = offset + chunkLen >= total
+				let curState = (*st).GetStreamState(sid)
+				let nextState = try curState.OnSendData(endStream && isLast)
+				_ = try (*st).flow.ConsumeSendWindow(sid, chunkLen)
+				.Ok(.(chunkLen, isLast, nextState))
+			}
+			let plan = try planRes
+			let chunkLen = plan.0
+			if chunkLen <= 0 {
+				return .Ok(0)
+			}
+			let isLast = plan.1
+			let nextState = plan.2
+			let flags: U8 = if endStream && isLast {
+				H2_FLAG_END_STREAM
+			} else {
+				0u8
+			}
+			_ = try (*w).SendFramePair(.Data, flags, sid, payload[offset..offset + chunkLen])
+			if endStream && isLast {
+				sess.stateMu.With { st =>
+					(*st).SetStreamState(sid, nextState)
+					if let .Some(existing) = (*st).streams.Get(sid) {
+						var sb = existing
+						sb.localEnded = true
+						(*st).streams.Set(sid, sb)
+					}
+				}
+			}
+			.Ok(chunkLen)
+		}
+	}
+
+	/// Sends `data` bytes on this stream, splitting across `MAX_FRAME_SIZE` chunks and strictly
+	/// honoring RFC 9113 connection-level and stream-level `WINDOW_UPDATE` flow control.
+	pub fun WriteData(var self, data: Slice[U8], endStream: Bool) -> Unit ! H2Error {
+		let sid = self.streamId
+		let sess = self.session
+		let payload = List[U8].WithCapacity(data.Len())
+		if data.Len() > 0 {
+			payload.AppendSlice(data)
+		}
+		let total = payload.Len()
+		if total == 0 {
+			return self.WriteEmptyData(endStream)
+		}
+
+		// Validate stream state before entering chunked flow-controlled send loop.
+		let initRes: Unit ! H2Error = sess.stateMu.With { st =>
+			if (*st).closed {
+				return .Err(.IoError("connection is closed"))
+			}
+			if let .Some(sb) = (*st).streams.Get(sid) {
+				if let .Some(code) = sb.rstCode {
+					return .Err(.RstStreamReceived(sid, code))
+				}
+			}
+			let curState = (*st).GetStreamState(sid)
+			_ = try curState.OnSendData(endStream)
+			(*st).flow.EnsureStream(sid)
+			.Ok(.())
+		}
+		_ = try initRes
+
+		var offset: I64 = 0
+		for offset < total {
+			_ = try self.WaitForSendWindow()
+			let sentLen = try self.SendNextDataChunk(payload, offset, endStream)
+			offset += sentLen
+		}
+		.Ok(.())
+	}
+
+	/// Reads up to `max` decoded `DATA` bytes from this stream, returning an empty `List[U8]` on clean `END_STREAM`.
+	///
+	/// Consumed bytes trigger RFC 9113 connection-level and stream-level `WINDOW_UPDATE` replenishment
+	/// once the receive threshold is reached, providing genuine receiver-driven backpressure without
+	/// holding the session state lock across wire I/O.
+	pub fun ReadData(var self, max: I64) -> List[U8] ! H2Error {
+		if max < 0 {
+			return .Err(.ProtocolError("ReadData: negative max read size"))
+		}
+		if max == 0 {
+			return .Ok([])
+		}
+		let sid = self.streamId
+		let sess = self.session
+		for {
+			let stepRes: H2ReadStep ! H2Error = sess.stateMu.With { st =>
+				let sbOpt = (*st).streams.Get(sid)
+				let sb = match sbOpt {
+					.Some(b) => b
+					.None => return .Err(.StreamClosed(sid))
+				}
+				if let .Some(code) = sb.rstCode {
+					return .Err(.RstStreamReceived(sid, code))
+				}
+				let avail = sb.ReadableLen()
+				if avail > 0 {
+					let take = if avail < max { avail } else { max }
+					let out = List[U8].WithCapacity(take)
+					out.AppendSlice(sb.dataBuf[sb.dataPos..sb.dataPos + take])
+					var updated = sb
+					updated.dataPos += take
+					updated.Compact()
+					updated.recvConsumedUnacked += take
+					(*st).streams.Set(sid, updated)
+					(*st).connRecvConsumedUnacked += take
+					let connInc = (*st).ReserveConnWindowUpdate()
+					let streamInc = (*st).ReserveStreamWindowUpdate(sid)
+					return .Ok(.Ready(out, connInc, streamInc))
+				}
+				if sb.remoteEnded {
+					return .Ok(.Ready([], 0, 0))
+				}
+				if let .Some(ga) = (*st).goAway {
+					return .Err(.GoAwayReceived(ga.lastStreamId, ga.errorCode, ga.debugData))
+				}
+				if let .Some(err) = (*st).connError {
+					return .Err(err)
+				}
+				if (*st).closed {
+					return .Err(.IoError("connection is closed"))
+				}
+				.Ok(.Wait(sb.readWake))
+			}
+			match try stepRes {
+				.Ready(chunk, connInc, streamInc) => {
+					sess.SendPendingWindowUpdates(sid, connInc, streamInc)
+					return .Ok(chunk)
+				}
+				.Wait(wch) => {
+					_ = wch.RecvTimeoutMs(50)
+				}
+			}
+		}
+		.Ok([])
+	}
+
+	/// Sends trailing `HEADERS` with `END_STREAM = true`, rejecting pseudo-headers per RFC 9113 §8.1.
+	pub fun SendTrailers(var self, headers: List[HpackHeader]) -> Unit ! H2Error {
+		_ = try ValidateH2Headers(headers, false, true)
+		self.SendHeaders(headers, true)
+	}
+
+	/// Sends a `RST_STREAM` frame for this stream and releases any unread buffered bytes back to the connection window.
+	pub fun Reset(var self, code: H2ErrorCode) -> Unit ! H2Error {
+		let sid = self.streamId
+		let sess = self.session
+		let connInc: I64 = sess.stateMu.With { st =>
+			let inc = (*st).ReleaseUnreadToConnWindow(sid)
+			if let .Some(existing) = (*st).streams.Get(sid) {
+				var sb = existing
+				sb.localEnded = true
+				sb.remoteEnded = true
+				let rWake = sb.readWake
+				let wWake = sb.writeWake
+				(*st).streams.Set(sid, sb)
+				_ = rWake.TrySend(true)
+				_ = wWake.TrySend(true)
+			}
+			(*st).SetStreamState(sid, .Closed)
+			inc
+		}
+		sess.SendPendingWindowUpdates(sid, connInc, 0)
+		sess.writeMu.With { w => (*w).SendFrame(H2Frame.RstStream(sid, code)) }
+	}
+
+	/// Returns the HTTP `:status` received in peer response headers (`0` if not yet received).
+	pub fun ResponseStatus(self) -> I64 {
+		let sid = self.streamId
+		self.session.stateMu.With { st =>
+			match (*st).streams.Get(sid) {
+				.Some(sb) => sb.responseStatus
+				.None => 0
+			}
+		}
+	}
+
+	/// Returns a copy of the peer response headers received on this stream.
+	pub fun ResponseHeaders(self) -> List[HpackHeader] {
+		let sid = self.streamId
+		self.session.stateMu.With { st =>
+			match (*st).streams.Get(sid) {
+				.Some(sb) => CloneHeadersList(sb.responseHeaders)
+				.None => []
+			}
+		}
+	}
+
+	/// Returns a copy of the trailing headers received from the peer on this stream.
+	pub fun Trailers(self) -> List[HpackHeader] {
+		let sid = self.streamId
+		self.session.stateMu.With { st =>
+			match (*st).streams.Get(sid) {
+				.Some(sb) => CloneHeadersList(sb.trailers)
+				.None => []
+			}
+		}
+	}
+
+	/// Returns `true` once this side has sent `END_STREAM` (or reset the stream).
+	pub fun IsLocalEnded(self) -> Bool {
+		let sid = self.streamId
+		self.session.stateMu.With { st =>
+			match (*st).streams.Get(sid) {
+				.Some(sb) => sb.localEnded
+				.None => true
+			}
+		}
+	}
+
+	/// Returns `true` once the peer has sent `END_STREAM` (or reset the stream).
+	pub fun IsRemoteEnded(self) -> Bool {
+		let sid = self.streamId
+		self.session.stateMu.With { st =>
+			match (*st).streams.Get(sid) {
+				.Some(sb) => sb.remoteEnded
+				.None => true
+			}
+		}
+	}
+
+	/// Returns a snapshot of connection and stream flow-control windows and `WINDOW_UPDATE` counts.
+	pub fun FlowStats(self) -> H2FlowStats {
+		let sid = self.streamId
+		self.session.stateMu.With { st => (*st).BuildFlowStats(sid) }
+	}
+
+	/// Releases buffered receive bytes back to the connection window; if both ends are closed, removes stream state.
+	pub fun Close(var self) {
+		let sid = self.streamId
+		let sess = self.session
+		let connInc: I64 = sess.stateMu.With { st =>
+			let inc = (*st).ReleaseUnreadToConnWindow(sid)
+			if let .Some(sb) = (*st).streams.Get(sid) {
+				if sb.localEnded && sb.remoteEnded {
+					_ = (*st).streams.Delete(sid)
+				}
+			}
+			inc
+		}
+		sess.SendPendingWindowUpdates(sid, connInc, 0)
+	}
+}
+
+fun H2ErrorToIoError(err: H2Error) -> io.IoError {
+	match err {
+		.UnexpectedEof => io.IoError.New(.UnexpectedEof, err.Message())
+		.RstStreamReceived(_, _) => io.IoError.New(.ConnectionReset, err.Message())
+		.GoAwayReceived(_, _, _) => io.IoError.New(.BrokenPipe, err.Message())
+		.StreamClosed(_) => io.IoError.New(.BrokenPipe, err.Message())
+		_ => io.IoError.New(.Other, err.Message())
+	}
+}
+
+def H2RawStream: io.Reader {
+	/// Reads up to `max` bytes from this HTTP/2 stream into `buf`, implementing `std.io.Reader`.
+	pub fun Read(var self, buf: List[U8], max: I64) -> I64 ! io.IoError {
+		match self.ReadData(max) {
+			.Ok(chunk) => {
+				if chunk.Len() == 0 {
+					return .Ok(0)
+				}
+				buf.AppendSlice(chunk.AsSlice())
+				.Ok(chunk.Len())
+			}
+			.Err(e) => .Err(H2ErrorToIoError(e))
+		}
+	}
+}
+
+def H2RawStream: io.Writer {
+	/// Writes `data` as HTTP/2 `DATA` frames (`endStream = false`), implementing `std.io.Writer`.
+	pub fun Write(var self, data: Slice[U8]) -> I64 ! io.IoError {
+		match self.WriteData(data, false) {
+			.Ok(_) => .Ok(data.Len())
+			.Err(e) => .Err(H2ErrorToIoError(e))
+		}
+	}
+}

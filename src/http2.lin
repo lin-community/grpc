@@ -287,7 +287,9 @@ fun ReadU24BE(data: List[U8], pos: I64) -> I64 {
 
 @When(BuildTarget.ARCH == .X86_64 || BuildTarget.ARCH == .AArch64)
 @NoGC
-fun ReadU32BePtr(p: *U8) -> U32 {
+@Inline
+// SAFETY: Caller guarantees `p[0..4]` is valid and pinned.
+unsafe fun ReadU32BePtr(p: *U8) -> U32 {
 	unsafe {
 		let le = mem.ReadUnaligned[U32](p as *U32)
 		((le & 0x000000FFu32) << 24u32) | ((le & 0x0000FF00u32) << 8u32) |
@@ -297,7 +299,9 @@ fun ReadU32BePtr(p: *U8) -> U32 {
 
 @When(!(BuildTarget.ARCH == .X86_64 || BuildTarget.ARCH == .AArch64))
 @NoGC
-fun ReadU32BePtr(p: *U8) -> U32 {
+@Inline
+// SAFETY: Caller guarantees `p[0..4]` is valid and pinned.
+unsafe fun ReadU32BePtr(p: *U8) -> U32 {
 	unsafe {
 		let b0 = p[0] as U32
 		let b1 = p[1] as U32

@@ -1,0 +1,205 @@
+//! Dedicated wire frame writer (`H2RawWriter`) and background reader (`H2RawReader`) for `H2RawSession`.
+
+@file:When(BuildTarget.HAS_NET)
+
+/// Wire frame writer guarded exclusively by `writeMu` (serializes HPACK encoding + frame writes + transport close/timeouts).
+struct H2RawWriter {
+	stream: Transport
+	encoder: HpackEncoder
+	peerMaxFrameSize: I64
+	nextClientStreamId: U32
+	closed: Bool
+	encodeBuf: List[U8] = []
+}
+
+def H2RawWriter {
+	fun SendFramePair(
+		var self,
+		frameType: H2FrameType,
+		flags: U8,
+		streamId: U32,
+		payload: Slice[U8],
+	) -> Unit ! H2Error {
+		if self.closed {
+			return .Err(.IoError("connection is closed"))
+		}
+		let hdr = try EncodeH2FrameHeader(frameType, flags, streamId, payload.Len())
+		match self.stream.WritePair(hdr.AsSlice(), payload) {
+			.Ok(_) => .Ok(.())
+			.Err(e) => .Err(.IoError(e.ToString()))
+		}
+	}
+
+	fun SendFrame(var self, frame: H2Frame) -> Unit ! H2Error {
+		if self.closed {
+			return .Err(.IoError("connection is closed"))
+		}
+		if frame.payload.Len() > 0 {
+			return self.SendFramePair(frame.frameType, frame.flags, frame.streamId, frame.payload.AsSlice())
+		}
+		let hdr = try EncodeH2FrameHeader(frame.frameType, frame.flags, frame.streamId, 0)
+		match self.stream.WriteAll(hdr.AsSlice()) {
+			.Ok(_) => .Ok(.())
+			.Err(e) => .Err(.IoError(e.ToString()))
+		}
+	}
+
+	fun SendHeadersFrames(var self, streamId: U32, headers: List[HpackHeader], endStream: Bool) -> Unit ! H2Error {
+		if self.closed {
+			return .Err(.IoError("connection is closed"))
+		}
+		self.encodeBuf.Clear()
+		self.encoder.EncodeInto(self.encodeBuf, headers)
+		let maxFrag = if self.peerMaxFrameSize > 0 {
+			self.peerMaxFrameSize
+		} else {
+			H2_DEFAULT_MAX_FRAME_SIZE
+		}
+		let blockLen = self.encodeBuf.Len()
+		let baseFlags: U8 = if endStream { H2_FLAG_END_STREAM } else { 0u8 }
+		if blockLen <= maxFrag {
+			let res = self.SendFramePair(.Headers, baseFlags | H2_FLAG_END_HEADERS, streamId, self.encodeBuf.AsSlice())
+			self.encodeBuf.Clear()
+			return res
+		}
+		_ = try self.SendFramePair(.Headers, baseFlags, streamId, self.encodeBuf[0..maxFrag])
+		var offset = maxFrag
+		for offset < blockLen {
+			let end = if offset + maxFrag < blockLen {
+				offset + maxFrag
+			} else {
+				blockLen
+			}
+			let cFlags: U8 = if end >= blockLen {
+				H2_FLAG_END_HEADERS
+			} else {
+				0u8
+			}
+			_ = try self.SendFramePair(.Continuation, cFlags, streamId, self.encodeBuf[offset..end])
+			offset = end
+		}
+		self.encodeBuf.Clear()
+		if self.encodeBuf.Cap() > 65536 {
+			self.encodeBuf = []
+		}
+		.Ok(.())
+	}
+
+	fun SendWindowUpdate(var self, streamId: U32, increment: I64) -> Unit ! H2Error {
+		if increment <= 0 || increment > H2_MAX_WINDOW_SIZE {
+			return .Err(.ProtocolError("invalid WINDOW_UPDATE increment"))
+		}
+		self.SendFrame(H2Frame.WindowUpdate(streamId, increment as U32))
+	}
+}
+
+/// Dedicated background reader state owned exclusively by the session reader coroutine (no lock held during socket reads).
+struct H2RawReader {
+	stream: Transport
+	isClient: Bool
+	localMaxFrameSize: I64
+	decoder: HpackDecoder
+	assembler: H2HeaderAssembler
+	readBuf: List[U8]
+	readPos: I64
+	initialHeadersSeen: Map[U32, Bool]
+	peerMaxStreamId: U32
+	readScratch: List[U8] = []
+}
+
+def H2RawReader {
+	fun CompactReadBuf(var self) {
+		let pos = self.readPos
+		if pos <= 0 {
+			return
+		}
+		let total = self.readBuf.Len()
+		if pos >= total {
+			self.readBuf.Clear()
+			self.readPos = 0
+			if self.readBuf.Cap() > 262144 {
+				self.readBuf = []
+			}
+			if self.readScratch.Cap() > 262144 {
+				self.readScratch = []
+			}
+			return
+		}
+		if pos >= 65536 || pos * 2 >= total {
+			let remaining = total - pos
+			self.readScratch.Clear()
+			self.readScratch.Reserve(remaining)
+			self.readScratch.AppendSlice(self.readBuf[pos..total])
+			let old = self.readBuf
+			self.readBuf = self.readScratch
+			self.readScratch = old
+			self.readScratch.Clear()
+			self.readPos = 0
+		}
+	}
+
+	fun EnsureReadBytes(var self, minBytes: I64) -> Unit ! H2Error {
+		for self.readBuf.Len() - self.readPos < minBytes {
+			let need = minBytes - (self.readBuf.Len() - self.readPos)
+			var chunk = if need > 32768 { need } else { 32768 }
+			if chunk > 262144 {
+				chunk = 262144
+			}
+			match self.stream.ReadInto(self.readBuf, chunk) {
+				.Ok(got) => {
+					if got == 0 {
+						return .Err(.UnexpectedEof)
+					}
+				}
+				.Err(e) => {
+					return .Err(.IoError(e.ToString()))
+				}
+			}
+		}
+		.Ok(.())
+	}
+
+	fun ReadRawFrame(var self) -> H2Frame ! H2Error {
+		_ = try self.EnsureReadBytes(H2_FRAME_HEADER_LEN)
+		let off = self.readPos
+		let payloadLen = ReadU24BE(self.readBuf, off)
+		if payloadLen > self.localMaxFrameSize {
+			return .Err(.FrameSizeError("peer frame payload " + payloadLen.ToString() + " exceeds local max " + self.localMaxFrameSize.ToString()))
+		}
+		let totalLen = H2_FRAME_HEADER_LEN + payloadLen
+		_ = try self.EnsureReadBytes(totalLen)
+		let frameOff = self.readPos
+		let frameType = H2FrameType.FromU8(self.readBuf[frameOff + 3])
+		let flags = self.readBuf[frameOff + 4]
+		let streamId = ReadU32BE(self.readBuf, frameOff + 5) & 0x7FFFFFFFu32
+		let payload: List[U8] = if payloadLen > 0 {
+			let p = List[U8].WithCapacity(payloadLen)
+			p.AppendSlice(self.readBuf[frameOff + H2_FRAME_HEADER_LEN..frameOff + totalLen])
+			p
+		} else {
+			[]
+		}
+		self.readPos = frameOff + totalLen
+		self.CompactReadBuf()
+		.Ok(H2Frame{
+			frameType: frameType
+			flags: flags
+			streamId: streamId
+			payload: payload
+		})
+	}
+
+	fun DecodeAssembledHeaders(var self, assembled: H2AssembledHeaderBlock) -> List[HpackHeader] ! H2Error {
+		let isTrailers = self.initialHeadersSeen.Has(assembled.streamId)
+		if isTrailers && !assembled.endStream {
+			return .Err(.ProtocolError("trailing HEADERS frame MUST set END_STREAM"))
+		}
+		let headers = match self.decoder.Decode(assembled.block) {
+			.Ok(hs) => hs
+			.Err(e) => return .Err(.CompressionError(e.Message()))
+		}
+		_ = try ValidateH2Headers(headers, self.isClient, isTrailers)
+		self.initialHeadersSeen.Set(assembled.streamId, true)
+		.Ok(headers)
+	}
+}

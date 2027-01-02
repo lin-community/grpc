@@ -1,0 +1,185 @@
+//! RFC 7541 Appendix B canonical Huffman code table, compact trie, and 12-bit 2-symbol root table builder.
+
+// Packed Huffman trie & branchless 12-bit 2-symbol root lookup encodings:
+// - `root` (4096 entries, 16 KB L1-resident):
+//   - bit 31 (`HUFF_LEAF_BIT`): 1- or 2-symbol leaf ->
+//     `sym0 = e & 0xFF`, `sym1 = (e >> 8) & 0xFF`, `nbits = (e >> 16) & 0xF`, `count = (e >> 20) & 0x3` (`1` or `2`)
+//   - bit 30 (`HUFF_CONT_BIT`): internal continuation at depth 12 -> `node = e & 0xFFFF`
+//   - `0`: invalid / EOS
+// - `trie` (<= 512 nodes):
+//   - bit 31 (`HUFF_LEAF_BIT`): leaf symbol -> `sym = e & 0xFF`
+//   - otherwise: `left = (e & 0xFFFF) - 1`, `right = ((e >> 16) & 0x7FFF) - 1` (`-1` = invalid/EOS)
+const HUFF_LEAF_BIT: U32 = 0x80000000u32
+const HUFF_CONT_BIT: U32 = 0x40000000u32
+
+struct HuffmanBuildNode {
+	left: I64
+	right: I64
+	sym: I64
+}
+
+fun MakeHuffmanCodes() -> List[U32] {
+	let c: List[U32] = [
+		0x1ff8u32, 0x7fffd8u32, 0xfffffe2u32, 0xfffffe3u32, 0xfffffe4u32, 0xfffffe5u32,
+		0xfffffe6u32, 0xfffffe7u32, 0xfffffe8u32, 0xffffeau32, 0x3ffffffcu32, 0xfffffe9u32,
+		0xfffffeau32, 0x3ffffffdu32, 0xfffffebu32, 0xfffffecu32, 0xfffffedu32, 0xfffffeeu32,
+		0xfffffefu32, 0xffffff0u32, 0xffffff1u32, 0xffffff2u32, 0x3ffffffeu32, 0xffffff3u32,
+		0xffffff4u32, 0xffffff5u32, 0xffffff6u32, 0xffffff7u32, 0xffffff8u32, 0xffffff9u32,
+		0xffffffau32, 0xffffffbu32, 0x14u32, 0x3f8u32, 0x3f9u32, 0xffau32, 0x1ff9u32, 0x15u32,
+		0xf8u32, 0x7fau32, 0x3fau32, 0x3fbu32, 0xf9u32, 0x7fbu32, 0xfau32, 0x16u32, 0x17u32,
+		0x18u32, 0x0u32, 0x1u32, 0x2u32, 0x19u32, 0x1au32, 0x1bu32, 0x1cu32, 0x1du32, 0x1eu32,
+		0x1fu32, 0x5cu32, 0xfbu32, 0x7ffcu32, 0x20u32, 0xffbu32, 0x3fcu32, 0x1ffau32, 0x21u32,
+		0x5du32, 0x5eu32, 0x5fu32, 0x60u32, 0x61u32, 0x62u32, 0x63u32, 0x64u32, 0x65u32, 0x66u32,
+		0x67u32, 0x68u32, 0x69u32, 0x6au32, 0x6bu32, 0x6cu32, 0x6du32, 0x6eu32, 0x6fu32, 0x70u32,
+		0x71u32, 0x72u32, 0xfcu32, 0x73u32, 0xfdu32, 0x1ffbu32, 0x7fff0u32, 0x1ffcu32, 0x3ffcu32,
+		0x22u32, 0x7ffdu32, 0x3u32, 0x23u32, 0x4u32, 0x24u32, 0x5u32, 0x25u32, 0x26u32, 0x27u32,
+		0x6u32, 0x74u32, 0x75u32, 0x28u32, 0x29u32, 0x2au32, 0x7u32, 0x2bu32, 0x76u32, 0x2cu32,
+		0x8u32, 0x9u32, 0x2du32, 0x77u32, 0x78u32, 0x79u32, 0x7au32, 0x7bu32, 0x7ffeu32, 0x7fcu32,
+		0x3ffdu32, 0x1ffdu32, 0xffffffcu32, 0xfffe6u32, 0x3fffd2u32, 0xfffe7u32, 0xfffe8u32,
+		0x3fffd3u32, 0x3fffd4u32, 0x3fffd5u32, 0x7fffd9u32, 0x3fffd6u32, 0x7fffdau32, 0x7fffdbu32,
+		0x7fffdcu32, 0x7fffddu32, 0x7fffdeu32, 0xffffebu32, 0x7fffdfu32, 0xffffecu32, 0xffffedu32,
+		0x3fffd7u32, 0x7fffe0u32, 0xffffeeu32, 0x7fffe1u32, 0x7fffe2u32, 0x7fffe3u32, 0x7fffe4u32,
+		0x1fffdcu32, 0x3fffd8u32, 0x7fffe5u32, 0x3fffd9u32, 0x7fffe6u32, 0x7fffe7u32, 0xffffefu32,
+		0x3fffdau32, 0x1fffddu32, 0xfffe9u32, 0x3fffdbu32, 0x3fffdcu32, 0x7fffe8u32, 0x7fffe9u32,
+		0x1fffdeu32, 0x7fffeau32, 0x3fffddu32, 0x3fffdeu32, 0xfffff0u32, 0x1fffdfu32, 0x3fffdfu32,
+		0x7fffebu32, 0x7fffecu32, 0x1fffe0u32, 0x1fffe1u32, 0x3fffe0u32, 0x1fffe2u32, 0x7fffedu32,
+		0x3fffe1u32, 0x7fffeeu32, 0x7fffefu32, 0xfffeau32, 0x3fffe2u32, 0x3fffe3u32, 0x3fffe4u32,
+		0x7ffff0u32, 0x3fffe5u32, 0x3fffe6u32, 0x7ffff1u32, 0x3ffffe0u32, 0x3ffffe1u32, 0xfffebu32,
+		0x7fff1u32, 0x3fffe7u32, 0x7ffff2u32, 0x3fffe8u32, 0x1ffffecu32, 0x3ffffe2u32, 0x3ffffe3u32,
+		0x3ffffe4u32, 0x7ffffdeu32, 0x7ffffdfu32, 0x3ffffe5u32, 0xfffff1u32, 0x1ffffedu32,
+		0x7fff2u32, 0x1fffe3u32, 0x3ffffe6u32, 0x7ffffe0u32, 0x7ffffe1u32, 0x3ffffe7u32,
+		0x7ffffe2u32, 0xfffff2u32, 0x1fffe4u32, 0x1fffe5u32, 0x3ffffe8u32, 0x3ffffe9u32,
+		0xffffffdu32, 0x7ffffe3u32, 0x7ffffe4u32, 0x7ffffe5u32, 0xfffecu32, 0xfffff3u32, 0xfffedu32,
+		0x1fffe6u32, 0x3fffe9u32, 0x1fffe7u32, 0x1fffe8u32, 0x7ffff3u32, 0x3fffeau32, 0x3fffebu32,
+		0x1ffffeeu32, 0x1ffffefu32, 0xfffff4u32, 0xfffff5u32, 0x3ffffeau32, 0x7ffff4u32,
+		0x3ffffebu32, 0x7ffffe6u32, 0x3ffffecu32, 0x3ffffedu32, 0x7ffffe7u32, 0x7ffffe8u32,
+		0x7ffffe9u32, 0x7ffffeau32, 0x7ffffebu32, 0xffffffeu32, 0x7ffffecu32, 0x7ffffedu32,
+		0x7ffffeeu32, 0x7ffffefu32, 0x7fffff0u32, 0x3ffffeeu32,
+	]
+	c
+}
+
+fun MakeHuffmanLens() -> List[I64] {
+	let l: List[I64] = [
+		13, 23, 28, 28, 28, 28, 28, 28, 28, 24, 30, 28, 28, 30, 28, 28, 28, 28, 28, 28, 28, 28, 30,
+		28, 28, 28, 28, 28, 28, 28, 28, 28, 6, 10, 10, 12, 13, 6, 8, 11, 10, 10, 8, 11, 8, 6, 6, 6,
+		5, 5, 5, 6, 6, 6, 6, 6, 6, 6, 7, 8, 15, 6, 12, 10, 13, 6, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7,
+		7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 8, 7, 8, 13, 19, 13, 14, 6, 15, 5, 6, 5, 6, 5, 6, 6, 6, 5,
+		7, 7, 6, 6, 6, 5, 6, 7, 6, 5, 5, 6, 7, 7, 7, 7, 7, 15, 11, 14, 13, 28, 20, 22, 20, 20, 22,
+		22, 22, 23, 22, 23, 23, 23, 23, 23, 24, 23, 24, 24, 22, 23, 24, 23, 23, 23, 23, 21, 22, 23,
+		22, 23, 23, 24, 22, 21, 20, 22, 22, 23, 23, 21, 23, 22, 22, 24, 21, 22, 23, 23, 21, 21, 22,
+		21, 23, 22, 23, 23, 20, 22, 22, 22, 23, 22, 22, 23, 26, 26, 20, 19, 22, 23, 22, 25, 26, 26,
+		26, 27, 27, 26, 24, 25, 19, 21, 26, 27, 27, 26, 27, 24, 21, 21, 26, 26, 28, 27, 27, 27, 20,
+		24, 20, 21, 22, 21, 21, 23, 22, 22, 25, 25, 24, 24, 26, 23, 26, 27, 26, 26, 27, 27, 27, 27,
+		27, 28, 27, 27, 27, 27, 27, 26,
+	]
+	l
+}
+
+fun InsertHuffmanBuildSymbol(build: List[HuffmanBuildNode], code: U64, nbits: I64, sym: I64) {
+	var nodeIdx: I64 = 0
+	var b = nbits - 1
+	for b >= 0 {
+		let bit = (code >> (b as U64)) & 1u64
+		let cur = build[nodeIdx]
+		var nxt = if bit == 0u64 { cur.left } else { cur.right }
+		if nxt == -1 {
+			nxt = build.Len()
+			build.Push(HuffmanBuildNode{ left: -1; right: -1; sym: -1 })
+			if bit == 0u64 {
+				build[nodeIdx] = HuffmanBuildNode{ left: nxt; right: cur.right; sym: cur.sym }
+			} else {
+				build[nodeIdx] = HuffmanBuildNode{ left: cur.left; right: nxt; sym: cur.sym }
+			}
+		}
+		nodeIdx = nxt
+		b -= 1
+	}
+	let leaf = build[nodeIdx]
+	build[nodeIdx] = HuffmanBuildNode{ left: leaf.left; right: leaf.right; sym: sym }
+}
+
+fun BuildHuffmanRootEntry(build: List[HuffmanBuildNode], w: I64) -> U32 {
+	var node: I64 = 0
+	var depth: I64 = 0
+	var packed: U32 = 0u32
+	var firstSym: I64 = -1
+	var b: I64 = 11
+	for b >= 0 {
+		let bit = (w >> b) & 1
+		node = if bit == 0 {
+			build[node].left
+		} else {
+			build[node].right
+		}
+		depth += 1
+		if node < 0 {
+			return packed
+		}
+		let s = build[node].sym
+		if s >= 0 {
+			if firstSym < 0 {
+				firstSym = s
+				packed = HUFF_LEAF_BIT | (1u32 << 20u32) | ((depth as U32) << 16u32) | (firstSym as U32)
+				node = 0
+			} else {
+				return HUFF_LEAF_BIT | (2u32 << 20u32) | ((depth as U32) << 16u32) | ((s as U32) << 8u32) | (firstSym as U32)
+			}
+		} else if depth == 12 && firstSym < 0 {
+			packed = HUFF_CONT_BIT | (node as U32)
+		}
+		b -= 1
+	}
+	packed
+}
+
+fun BuildHuffmanCodecTables() -> HuffmanCodec {
+	let codes = MakeHuffmanCodes()
+	let lens = MakeHuffmanLens()
+	let codeLens: List[U64] = List[U64].WithCapacity(256)
+	let build: List[HuffmanBuildNode] = [HuffmanBuildNode{ left: -1; right: -1; sym: -1 }]
+	var sym: I64 = 0
+	for sym < 256 {
+		let code = codes[sym] as U64
+		let nbits = lens[sym]
+		codeLens.Push((code << 8u64) | (nbits as U64))
+		InsertHuffmanBuildSymbol(build, code, nbits, sym)
+		sym += 1
+	}
+
+	let trie: List[U32] = List[U32].WithCapacity(build.Len())
+	var ti: I64 = 0
+	for ti < build.Len() {
+		let bn = build[ti]
+		if bn.sym >= 0 {
+			trie.Push(HUFF_LEAF_BIT | (bn.sym as U32))
+		} else {
+			let lEnc = (bn.left + 1) as U32
+			let rEnc = (bn.right + 1) as U32
+			trie.Push(lEnc | (rEnc << 16u32))
+		}
+		ti += 1
+	}
+
+	let root: List[U32] = List[U32].WithCapacity(4096)
+	var w: I64 = 0
+	for w < 4096 {
+		root.Push(BuildHuffmanRootEntry(build, w))
+		w += 1
+	}
+
+	let staticTable: List[HpackHeader] = List[HpackHeader].WithCapacity(HPACK_STATIC_TABLE_LEN + 1)
+	staticTable.Push(HpackHeader.New("", ""))
+	var si: I64 = 1
+	for si <= HPACK_STATIC_TABLE_LEN {
+		staticTable.Push(HpackHeader.New(StaticTableName(si), StaticTableValue(si)))
+		si += 1
+	}
+
+	HuffmanCodec{
+		codeLens: codeLens
+		trie: trie
+		root: root
+		staticTable: staticTable
+	}
+}

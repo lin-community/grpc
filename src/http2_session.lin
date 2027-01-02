@@ -1,3 +1,5 @@
+//! RFC 9113 HTTP/2 connection handshakes, frame reader/dispatcher, and stream-event engine (`H2Conn`).
+
 @file:When(BuildTarget.HAS_NET)
 
 import std.io
@@ -6,12 +8,6 @@ import std.net
 import tls
 
 def H2Conn {
-	// ============================================================================
-	// H2Conn: Bidirectional RFC 9113 Connection Engine
-	// ============================================================================
-
-	/// Bidirectional RFC 9113 HTTP/2 connection backed by a plaintext or TLS 1.3 `Transport`.
-
 	/// Performs a client-side HTTP/2 prior-knowledge (`h2c`) handshake over a raw TCP `stream`.
 	pub fun ClientHandshake(stream: net.TcpStream) -> H2Conn ! H2Error {
 		var tcp = stream
@@ -121,7 +117,6 @@ def H2Conn {
 	}
 
 	/// Returns `true` if this connection has been closed.
-
 	pub fun IsClosed(self) -> Bool {
 		if let .Some(sess) = self.rawSession {
 			return sess.IsClosed()
@@ -131,7 +126,6 @@ def H2Conn {
 
 	/// Sets the underlying read timeout in milliseconds (`0` disables timeout; community TLS timeouts
 	/// are configured at handshake time and this is a no-op for community `Tls` transports).
-
 	pub fun SetReadTimeoutMs(var self, ms: I64) {
 		if let .Some(sess) = self.rawSession {
 			var s = sess
@@ -143,7 +137,6 @@ def H2Conn {
 
 	/// Sets the underlying write timeout in milliseconds (`0` disables timeout; community TLS timeouts
 	/// are configured at handshake time and this is a no-op for community `Tls` transports).
-
 	pub fun SetWriteTimeoutMs(var self, ms: I64) {
 		if let .Some(sess) = self.rawSession {
 			var s = sess
@@ -154,7 +147,6 @@ def H2Conn {
 	}
 
 	/// Closes the underlying connection (idempotent).
-
 	pub fun Close(var self) {
 		if let .Some(sess) = self.rawSession {
 			var s = sess
@@ -332,299 +324,6 @@ def H2Conn {
 		}
 	}
 
-	/// Sends HPACK-encoded `headers` on `streamId`, automatically splitting across `CONTINUATION` frames if needed.
-
-	pub fun SendHeaders(var self, streamId: U32, headers: List[HpackHeader], endStream: Bool) -> Unit ! H2Error {
-		if streamId == 0u32 {
-			return .Err(.ProtocolError("HEADERS cannot be sent on stream 0"))
-		}
-		_ = try ValidateH2HeaderNames(headers)
-		let curState = self.GetStreamState(streamId)
-		let nextState = try curState.OnSendHeaders(endStream)
-		self.flow.EnsureStream(streamId)
-
-		self.encodeBuf.Clear()
-		self.encoder.EncodeInto(self.encodeBuf, headers)
-		let maxFrag = if self.peerSettings.maxFrameSize > 0 {
-			self.peerSettings.maxFrameSize
-		} else {
-			H2_DEFAULT_MAX_FRAME_SIZE
-		}
-		let blockLen = self.encodeBuf.Len()
-		let baseFlags: U8 = if endStream { H2_FLAG_END_STREAM } else { 0u8 }
-		if blockLen <= maxFrag {
-			_ = try self.SendFramePair(.Headers, baseFlags | H2_FLAG_END_HEADERS, streamId, self.encodeBuf.AsSlice())
-		} else {
-			_ = try self.SendFramePair(.Headers, baseFlags, streamId, self.encodeBuf[0..maxFrag])
-			var offset = maxFrag
-			for offset < blockLen {
-				let end = if offset + maxFrag < blockLen {
-					offset + maxFrag
-				} else {
-					blockLen
-				}
-				let cFlags: U8 = if end >= blockLen {
-					H2_FLAG_END_HEADERS
-				} else {
-					0u8
-				}
-				_ = try self.SendFramePair(.Continuation, cFlags, streamId, self.encodeBuf[offset..end])
-				offset = end
-			}
-		}
-		self.encodeBuf.Clear()
-		if self.encodeBuf.Cap() > 65536 {
-			self.encodeBuf = []
-		}
-		self.SetStreamState(streamId, nextState)
-		.Ok(.())
-	}
-
-	/// Sends `HEADERS` + single `DATA` frame coalesced in one OS `writev(2)` syscall when both fit in a single frame and window.
-	fun SendHeadersAndData(var self, streamId: U32, headers: List[HpackHeader], data: List[U8]) -> Unit ! H2Error {
-		let dataLen = data.Len()
-		if dataLen == 0 {
-			return self.SendHeaders(streamId, headers, true)
-		}
-		let maxFrag = if self.peerSettings.maxFrameSize > 0 {
-			self.peerSettings.maxFrameSize
-		} else {
-			H2_DEFAULT_MAX_FRAME_SIZE
-		}
-		self.flow.EnsureStream(streamId)
-		if !self.closed && dataLen <= maxFrag && self.flow.AvailableSendWindow(streamId) >= dataLen {
-			if streamId == 0u32 {
-				return .Err(.ProtocolError("HEADERS cannot be sent on stream 0"))
-			}
-			_ = try ValidateH2HeaderNames(headers)
-			let curState = self.GetStreamState(streamId)
-			let afterHdr = try curState.OnSendHeaders(false)
-			let afterData = try afterHdr.OnSendData(true)
-			self.encodeBuf.Clear()
-			self.encoder.EncodeInto(self.encodeBuf, headers)
-			if self.encodeBuf.Len() <= maxFrag {
-				let h1 = try EncodeH2FrameHeader(.Headers, H2_FLAG_END_HEADERS, streamId, self.encodeBuf.Len())
-				let h2 = try EncodeH2FrameHeader(.Data, H2_FLAG_END_STREAM, streamId, dataLen)
-				_ = try self.flow.ConsumeSendWindow(streamId, dataLen)
-				let iov: Array[Slice[U8], 4] = [
-					h1.AsSlice(), self.encodeBuf.AsSlice(), h2.AsSlice(), data.AsSlice(),
-				]
-				let wRes = self.stream.WriteVectored(iov.AsSlice())
-				self.encodeBuf.Clear()
-				if self.encodeBuf.Cap() > 65536 {
-					self.encodeBuf = []
-				}
-				match wRes {
-					.Ok(_) => {
-						self.SetStreamState(streamId, afterData)
-						return .Ok(.())
-					}
-					.Err(e) => return .Err(.IoError(e.ToString()))
-				}
-			}
-			self.encodeBuf.Clear()
-		}
-		_ = try self.SendHeaders(streamId, headers, false)
-		self.SendData(streamId, data, true)
-	}
-
-	/// Sends `data` on `streamId`, honoring peer `MAX_FRAME_SIZE` and RFC 9113 connection/stream flow-control windows.
-
-	pub fun SendData(var self, streamId: U32, data: List[U8], endStream: Bool) -> Unit ! H2Error {
-		if streamId == 0u32 {
-			return .Err(.ProtocolError("DATA cannot be sent on stream 0"))
-		}
-		let curState = self.GetStreamState(streamId)
-		let nextState = try curState.OnSendData(endStream)
-		self.flow.EnsureStream(streamId)
-
-		let total = data.Len()
-		if total == 0 {
-			if endStream {
-				_ = try self.SendFrame(H2Frame.Data(streamId, [], true))
-			}
-			self.SetStreamState(streamId, nextState)
-			return .Ok(.())
-		}
-
-		let maxFrag = if self.peerSettings.maxFrameSize > 0 {
-			self.peerSettings.maxFrameSize
-		} else {
-			H2_DEFAULT_MAX_FRAME_SIZE
-		}
-		var offset: I64 = 0
-		for offset < total {
-			// Wait for WINDOW_UPDATE if send window is exhausted, buffering any stream events safely.
-			for self.flow.AvailableSendWindow(streamId) <= 0 {
-				let evOpt = try self.ProcessOneFrame()
-				if let .Some(ev) = evOpt {
-					self.pendingEvents.Push(ev)
-				}
-			}
-			let rem = total - offset
-			let avail = self.flow.AvailableSendWindow(streamId)
-			var chunkLen = rem
-			if chunkLen > maxFrag {
-				chunkLen = maxFrag
-			}
-			if chunkLen > avail {
-				chunkLen = avail
-			}
-			let isLast = offset + chunkLen >= total
-			let flags: U8 = if endStream && isLast {
-				H2_FLAG_END_STREAM
-			} else {
-				0u8
-			}
-			_ = try self.flow.ConsumeSendWindow(streamId, chunkLen)
-			_ = try self.SendFramePair(.Data, flags, streamId, data[offset..offset + chunkLen])
-			offset += chunkLen
-		}
-		self.SetStreamState(streamId, nextState)
-		.Ok(.())
-	}
-
-	/// Sends a complete HTTP/2 response (`HEADERS`, optional `DATA`, optional trailing `HEADERS`) on `streamId`,
-	/// coalescing single-frame responses into one `writev(2)` syscall when flow-control window permits.
-
-	pub fun SendResponse(var self, streamId: U32, resp: H2Response) -> Unit ! H2Error {
-		let initHeaders: List[HpackHeader] = List[HpackHeader].WithCapacity(1 + resp.headers.Len())
-		initHeaders.Push(HpackHeader.New(":status", resp.status.ToString()))
-		initHeaders.AppendAll(resp.headers)
-		let hasBody = resp.body.Len() > 0
-		let hasTrailers = resp.trailers.Len() > 0
-		if !hasBody && !hasTrailers {
-			// Trailers-Only or empty-body response in a single HEADERS frame with END_STREAM.
-			return self.SendHeaders(streamId, initHeaders, true)
-		}
-		let maxFrag = if self.peerSettings.maxFrameSize > 0 {
-			self.peerSettings.maxFrameSize
-		} else {
-			H2_DEFAULT_MAX_FRAME_SIZE
-		}
-		let bodyLen = resp.body.Len()
-		self.flow.EnsureStream(streamId)
-		if !self.closed && streamId != 0u32 && bodyLen <= maxFrag &&
-				self.flow.AvailableSendWindow(streamId) >= bodyLen {
-			_ = try ValidateH2HeaderNames(initHeaders)
-			if hasTrailers {
-				_ = try ValidateH2HeaderNames(resp.trailers)
-			}
-			let curState = self.GetStreamState(streamId)
-			let afterInit = try curState.OnSendHeaders(false)
-			let afterBody = if hasBody {
-				try afterInit.OnSendData(!hasTrailers)
-			} else {
-				afterInit
-			}
-			let finalState = if hasTrailers {
-				try afterBody.OnSendHeaders(true)
-			} else {
-				afterBody
-			}
-			self.encodeBuf.Clear()
-			self.encoder.EncodeInto(self.encodeBuf, initHeaders)
-			if self.encodeBuf.Len() <= maxFrag {
-				if hasTrailers {
-					self.encodeBuf2.Clear()
-					self.encoder.EncodeInto(self.encodeBuf2, resp.trailers)
-				}
-				if !hasTrailers || self.encodeBuf2.Len() <= maxFrag {
-					let h1 = try EncodeH2FrameHeader(.Headers, H2_FLAG_END_HEADERS, streamId, self.encodeBuf.Len())
-					var wRes: Unit ! io.IoError = .Ok(.())
-					if hasBody && hasTrailers {
-						let h2 = try EncodeH2FrameHeader(.Data, 0u8, streamId, bodyLen)
-						let h3 = try EncodeH2FrameHeader(
-							.Headers,
-							H2_FLAG_END_STREAM | H2_FLAG_END_HEADERS,
-							streamId,
-							self.encodeBuf2.Len(),
-						)
-						_ = try self.flow.ConsumeSendWindow(streamId, bodyLen)
-						let iov: Array[Slice[U8], 6] = [
-							h1.AsSlice(), self.encodeBuf.AsSlice(), h2.AsSlice(),
-							resp.body.AsSlice(), h3.AsSlice(), self.encodeBuf2.AsSlice(),
-						]
-						wRes = self.stream.WriteVectored(iov.AsSlice())
-					} else if hasBody {
-						let h2 = try EncodeH2FrameHeader(.Data, H2_FLAG_END_STREAM, streamId, bodyLen)
-						_ = try self.flow.ConsumeSendWindow(streamId, bodyLen)
-						let iov: Array[Slice[U8], 4] = [
-							h1.AsSlice(), self.encodeBuf.AsSlice(), h2.AsSlice(),
-							resp.body.AsSlice(),
-						]
-						wRes = self.stream.WriteVectored(iov.AsSlice())
-					} else {
-						let h3 = try EncodeH2FrameHeader(
-							.Headers,
-							H2_FLAG_END_STREAM | H2_FLAG_END_HEADERS,
-							streamId,
-							self.encodeBuf2.Len(),
-						)
-						let iov: Array[Slice[U8], 4] = [
-							h1.AsSlice(), self.encodeBuf.AsSlice(), h3.AsSlice(),
-							self.encodeBuf2.AsSlice(),
-						]
-						wRes = self.stream.WriteVectored(iov.AsSlice())
-					}
-					self.encodeBuf.Clear()
-					self.encodeBuf2.Clear()
-					if self.encodeBuf.Cap() > 65536 {
-						self.encodeBuf = []
-					}
-					if self.encodeBuf2.Cap() > 65536 {
-						self.encodeBuf2 = []
-					}
-					match wRes {
-						.Ok(_) => {
-							self.SetStreamState(streamId, finalState)
-							return .Ok(.())
-						}
-						.Err(e) => return .Err(.IoError(e.ToString()))
-					}
-				}
-				self.encodeBuf2.Clear()
-			}
-			self.encodeBuf.Clear()
-		}
-		_ = try self.SendHeaders(streamId, initHeaders, false)
-		if hasBody {
-			_ = try self.SendData(streamId, resp.body, !hasTrailers)
-		}
-		if hasTrailers {
-			_ = try self.SendHeaders(streamId, resp.trailers, true)
-		}
-		.Ok(.())
-	}
-
-	/// Sends a `RST_STREAM` frame and closes the stream locally.
-
-	pub fun SendRstStream(var self, streamId: U32, code: H2ErrorCode) -> Unit ! H2Error {
-		self.SetStreamState(streamId, .Closed)
-		self.SendFrame(H2Frame.RstStream(streamId, code))
-	}
-
-	/// Sends a `PING` frame with 8-byte opaque payload.
-
-	pub fun SendPing(var self, opaqueData: List[U8]) -> Unit ! H2Error {
-		self.SendFrame(H2Frame.Ping(opaqueData, false))
-	}
-
-	/// Sends a `GOAWAY` frame announcing graceful or error shutdown.
-
-	pub fun SendGoAway(var self, lastStreamId: U32, code: H2ErrorCode, debugData: String) -> Unit ! H2Error {
-		self.SendFrame(H2Frame.GoAway(lastStreamId, code, debugData))
-	}
-
-	/// Sends a `WINDOW_UPDATE` frame for connection (`0`) or a stream.
-
-	pub fun SendWindowUpdate(var self, streamId: U32, increment: I64) -> Unit ! H2Error {
-		if increment <= 0 || increment > H2_MAX_WINDOW_SIZE {
-			return .Err(.ProtocolError("invalid WINDOW_UPDATE increment"))
-		}
-		self.SendFrame(H2Frame.WindowUpdate(streamId, increment as U32))
-	}
-
 	fun ProcessOneFrame(var self) -> ?H2StreamEvent ! H2Error {
 		let frame = try self.ReadRawFrame()
 		// Enforce RFC 9113 §6.10: while assembling CONTINUATION, only CONTINUATION on the same stream is valid.
@@ -757,7 +456,6 @@ def H2Conn {
 	}
 
 	/// Reads the next stream-level `H2StreamEvent`, automatically processing `SETTINGS`, `PING`, `WINDOW_UPDATE`, and `PRIORITY`.
-
 	pub fun ReadEvent(var self) -> H2StreamEvent ! H2Error {
 		if self.pendingEventHead < self.pendingEvents.Len() {
 			let first = self.pendingEvents[self.pendingEventHead]
@@ -793,10 +491,6 @@ struct PartialH2Response {
 }
 
 def PartialH2Response {
-	// ============================================================================
-	// H2Client: Multiplexed HTTP/2 h2c Client
-	// ============================================================================
-
 	fun New() -> PartialH2Response {
 		PartialH2Response{
 			hasInitialHeaders: false

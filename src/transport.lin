@@ -38,6 +38,7 @@ pub enum Transport {
 	Custom(H2CustomTransport)
 }
 
+@Cold
 fun TransportTlsIoError(msg: String) -> io.IoError {
 	var kind: io.IoErrorKind = .Other
 	if msg.Contains("closed") {
@@ -46,6 +47,50 @@ fun TransportTlsIoError(msg: String) -> io.IoError {
 		kind = .TimedOut
 	}
 	io.IoError.New(kind, msg)
+}
+
+fun WriteAllTcpStream(var s: net.TcpStream, data: Slice[U8]) -> Unit ! io.IoError {
+	var off: I64 = 0
+	let total = data.Len()
+	for off < total {
+		match s.Write(data[off..total]) {
+			.Ok(n) => {
+				if n <= 0 {
+					return .Err(io.IoError.New(.WriteZero, "transport: tcp connection closed during write"))
+				}
+				off += n
+			}
+			.Err(e) => {
+				if e.kind == .Interrupted {
+					continue
+				}
+				return .Err(e)
+			}
+		}
+	}
+	.Ok(.())
+}
+
+fun WriteAllStdTlsStream(var s: stdtls.Stream[net.TcpStream], data: Slice[U8]) -> Unit ! io.IoError {
+	var off: I64 = 0
+	let total = data.Len()
+	for off < total {
+		match s.Write(data[off..total]) {
+			.Ok(n) => {
+				if n <= 0 {
+					return .Err(io.IoError.New(.WriteZero, "transport: std.tls connection closed during write"))
+				}
+				off += n
+			}
+			.Err(e) => {
+				if e.kind == .Interrupted {
+					continue
+				}
+				return .Err(e)
+			}
+		}
+	}
+	.Ok(.())
 }
 
 /// Defaulted connection options for `Transport` (plaintext unless `tlsEnabled` is set).
@@ -160,28 +205,9 @@ def Transport {
 		match *self {
 			.Plain(x) => {
 				var s = x
-				var off: I64 = 0
-				let total = data.Len()
-				for off < total {
-					match s.Write(data[off..total]) {
-						.Ok(n) => {
-							if n <= 0 {
-								*self = Transport.Plain(s)
-								return .Err(io.IoError.New(.WriteZero, "transport: tcp connection closed during write"))
-							}
-							off += n
-						}
-						.Err(e) => {
-							if e.kind == .Interrupted {
-								continue
-							}
-							*self = Transport.Plain(s)
-							return .Err(e)
-						}
-					}
-				}
+				let res = WriteAllTcpStream(var s, data)
 				*self = Transport.Plain(s)
-				.Ok(.())
+				res
 			}
 			.Tls(x) => {
 				var t = x
@@ -196,28 +222,9 @@ def Transport {
 			}
 			.StdTls(x) => {
 				var s = x
-				var off: I64 = 0
-				let total = data.Len()
-				for off < total {
-					match s.Write(data[off..total]) {
-						.Ok(n) => {
-							if n <= 0 {
-								*self = Transport.StdTls(s)
-								return .Err(io.IoError.New(.WriteZero, "transport: std.tls connection closed during write"))
-							}
-							off += n
-						}
-						.Err(e) => {
-							if e.kind == .Interrupted {
-								continue
-							}
-							*self = Transport.StdTls(s)
-							return .Err(e)
-						}
-					}
-				}
+				let res = WriteAllStdTlsStream(var s, data)
 				*self = Transport.StdTls(s)
-				.Ok(.())
+				res
 			}
 			.Custom(c) => {
 				let writeFn = c.writeAll
@@ -408,225 +415,4 @@ def Transport: io.Writer {
 		try self.WriteAll(data)
 		.Ok(data.Len())
 	}
-}
-
-/// Connects to `config.host:config.port` and returns a plaintext or verified TLS 1.3 transport.
-///
-/// When `config.tlsEnabled` is `true`, any TCP/TLS/ALPN/verification failure is returned
-/// as an error and the connection is closed; there is never a silent fallback to plaintext.
-pub fun ConnectTransport(config: TransportConfig) -> Transport ! io.IoError {
-	if config.port <= 0 || config.port > 65535 {
-		return .Err(io.IoError.New(.InvalidInput, "transport: invalid port " + config.port.ToString()))
-	}
-	let addrs = match net.Resolve(config.host) {
-		.Ok(list) => list
-		.Err(e) => return .Err(io.IoError.New(.Other, "transport: failed to resolve host '" + config.host + "': " + e.ToString()))
-	}
-	if addrs.Len() == 0 {
-		return .Err(io.IoError.New(.Other, "transport: failed to resolve host '" + config.host + "'"))
-	}
-	let connectTimeout = if config.connectTimeoutMs > 0 {
-		config.connectTimeoutMs
-	} else if config.readTimeoutMs > 0 {
-		config.readTimeoutMs
-	} else {
-		10000
-	}
-	let connectOpts = net.ConnectConfig{
-		timeout: time.Duration.FromMillis(connectTimeout)
-		noDelay: true
-		keepAlive: false
-	}
-	let writeTimeout = if config.writeTimeoutMs > 0 {
-		config.writeTimeoutMs
-	} else {
-		config.readTimeoutMs
-	}
-	var lastErr = ""
-	var tcpOpt: ?net.TcpStream = .None
-	for ip in addrs {
-		let addr = net.SocketAddr.New(ip, config.port as U16)
-		match net.TcpStream.ConnectWith(addr, connectOpts) {
-			.Ok(s) => {
-				tcpOpt = .Some(s)
-				break
-			}
-			.Err(e) => {
-				lastErr = e.ToString()
-			}
-		}
-	}
-	let tcp = match tcpOpt {
-		.Some(s) => s
-		.None => return .Err(io.IoError.New(
-			.Other,
-			"transport: failed to connect to " + config.host + ":" + config.port.ToString() + ": " + lastErr,
-		))
-	}
-	var tcpMut = tcp
-	if config.readTimeoutMs > 0 {
-		tcpMut.SetReadTimeout(time.Duration.FromMillis(config.readTimeoutMs))
-	}
-	if writeTimeout > 0 {
-		tcpMut.SetWriteTimeout(time.Duration.FromMillis(writeTimeout))
-	}
-	if !config.tlsEnabled {
-		return .Ok(Transport.Plain(tcpMut))
-	}
-
-	var tlsCfg = tls.TlsClientConfig.Default()
-	let verifyName = if config.serverName.Len() > 0 {
-		config.serverName
-	} else {
-		config.host
-	}
-	tlsCfg.serverName = verifyName
-	let alpn: List[String] = List[String].WithCapacity(config.alpnProtocols.Len() + 1)
-	if config.alpnProtocols.Len() > 0 {
-		alpn.AppendSlice(config.alpnProtocols.AsSlice())
-	} else if config.requireAlpn.Len() > 0 {
-		alpn.Push(config.requireAlpn)
-	}
-	tlsCfg.alpnProtocols = alpn
-	if config.rootCaPem.Len() > 0 {
-		match tlsCfg.AddRootCaPem(config.rootCaPem) {
-			.Ok(_) => {}
-			.Err(e) => {
-				tcpMut.Close()
-				return .Err(io.IoError.New(.InvalidInput, "transport: invalid root CA PEM: " + e))
-			}
-		}
-	}
-	let stream = match tls.TlsClient.Handshake(tcpMut, verifyName, tlsCfg) {
-		.Ok(s) => s
-		.Err(e) => {
-			tcpMut.Close()
-			return .Err(io.IoError.New(.Other, "transport: tls handshake failed: " + e))
-		}
-	}
-	if config.requireAlpn.Len() > 0 {
-		let gotAlpn = stream.NegotiatedAlpn()
-		if gotAlpn != config.requireAlpn {
-			var streamMut = stream
-			streamMut.Close()
-			return .Err(io.IoError.New(
-				.Other,
-				"transport: tls ALPN mismatch: expected '" + config.requireAlpn + "', got '" + gotAlpn + "'",
-			))
-		}
-	}
-	.Ok(Transport.Tls(stream))
-}
-
-/// Performs a verified TLS 1.3 server handshake on an accepted TCP stream and requires `requireAlpn`.
-pub fun AcceptTlsTransport(
-	tcp: net.TcpStream,
-	config: tls.TlsServerConfig,
-	requireAlpn: String,
-) -> Transport ! io.IoError {
-	let stream = match tls.TlsServer.Accept(tcp, config) {
-		.Ok(s) => s
-		.Err(e) => {
-			var tcpMut = tcp
-			tcpMut.Close()
-			return .Err(io.IoError.New(.Other, "transport: tls accept handshake failed: " + e))
-		}
-	}
-	if requireAlpn.Len() > 0 {
-		let gotAlpn = stream.NegotiatedAlpn()
-		if gotAlpn != requireAlpn {
-			var streamMut = stream
-			streamMut.Close()
-			return .Err(io.IoError.New(
-				.Other,
-				"transport: tls ALPN mismatch: expected '" + requireAlpn + "', got '" + gotAlpn + "'",
-			))
-		}
-	}
-	.Ok(Transport.Tls(stream))
-}
-
-/// Connects to `host:port` over TCP and completes a `std.tls` TLS 1.3 handshake,
-/// optionally requiring negotiated ALPN `requireAlpn`.
-pub fun ConnectStdTlsTransport(
-	host: String,
-	port: I64,
-	config: stdtls.Config,
-	requireAlpn: String,
-) -> Transport ! io.IoError {
-	if port <= 0 || port > 65535 {
-		return .Err(io.IoError.New(.InvalidInput, "transport: invalid port " + port.ToString()))
-	}
-	let addrs = match net.Resolve(host) {
-		.Ok(list) => list
-		.Err(e) => return .Err(io.IoError.New(.Other, "transport: failed to resolve host '" + host + "': " + e.ToString()))
-	}
-	if addrs.Len() == 0 {
-		return .Err(io.IoError.New(.Other, "transport: failed to resolve host '" + host + "'"))
-	}
-	let connectOpts = net.ConnectConfig{
-		timeout: time.Duration.FromMillis(10000)
-		noDelay: true
-		keepAlive: false
-	}
-	var lastErr = ""
-	var tcpOpt: ?net.TcpStream = .None
-	for ip in addrs {
-		let addr = net.SocketAddr.New(ip, port as U16)
-		match net.TcpStream.ConnectWith(addr, connectOpts) {
-			.Ok(s) => {
-				tcpOpt = .Some(s)
-				break
-			}
-			.Err(e) => {
-				lastErr = e.ToString()
-			}
-		}
-	}
-	let tcp = match tcpOpt {
-		.Some(s) => s
-		.None => return .Err(io.IoError.New(.Other, "transport: failed to connect to " + host + ":" + port.ToString() + ": " + lastErr))
-	}
-	let stream = match stdtls.Stream.ConnectWith(tcp, config) {
-		.Ok(s) => s
-		.Err(e) => {
-			var tcpMut = tcp
-			tcpMut.Close()
-			return .Err(io.IoError.New(.Other, "transport: std.tls handshake failed: " + e.ToString()))
-		}
-	}
-	if requireAlpn.Len() > 0 && stream.negotiatedAlpn != requireAlpn {
-		var streamMut = stream
-		streamMut.Close()
-		return .Err(io.IoError.New(
-			.Other,
-			"transport: std.tls ALPN mismatch: expected '" + requireAlpn + "', got '" + stream.negotiatedAlpn + "'",
-		))
-	}
-	.Ok(Transport.StdTls(stream))
-}
-
-/// Performs a `std.tls` TLS 1.3 server handshake on an accepted TCP stream and optionally requires `requireAlpn`.
-pub fun AcceptStdTlsTransport(
-	tcp: net.TcpStream,
-	config: stdtls.ServerConfig,
-	requireAlpn: String,
-) -> Transport ! io.IoError {
-	let stream = match stdtls.Stream.AcceptWith(tcp, config) {
-		.Ok(s) => s
-		.Err(e) => {
-			var tcpMut = tcp
-			tcpMut.Close()
-			return .Err(io.IoError.New(.Other, "transport: std.tls accept handshake failed: " + e.ToString()))
-		}
-	}
-	if requireAlpn.Len() > 0 && stream.negotiatedAlpn != requireAlpn {
-		var streamMut = stream
-		streamMut.Close()
-		return .Err(io.IoError.New(
-			.Other,
-			"transport: std.tls ALPN mismatch: expected '" + requireAlpn + "', got '" + stream.negotiatedAlpn + "'",
-		))
-	}
-	.Ok(Transport.StdTls(stream))
 }

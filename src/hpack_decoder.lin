@@ -1,0 +1,245 @@
+//! RFC 7541 stateful `HpackDecoder` with bounded header-list size enforcement.
+
+@Cold
+fun HpackInvalidIndexErr(index: I64) -> HpackError {
+	.InvalidIndex(index)
+}
+
+@Cold
+fun HpackLimitExceededErr(got: I64, limit: I64) -> HpackError {
+	.TableSizeExceedsLimit(got, limit)
+}
+
+/// Stateful RFC 7541 HPACK header block decoder.
+pub struct HpackDecoder {
+	table: DynamicTable
+	huffman: HuffmanCodec
+	protocolMaxTableSize: I64
+	maxHeaderListSize: I64 = HPACK_DEFAULT_MAX_HEADER_LIST_SIZE
+	huffScratch: List[U8] = []
+}
+
+def HpackDecoder {
+	/// Creates a new `HpackDecoder` with default 4096-byte dynamic table limit and 64 KiB header list limit.
+	pub fun New() -> HpackDecoder {
+		HpackDecoder.WithMaxTableSize(HPACK_DEFAULT_MAX_TABLE_SIZE)
+	}
+
+	/// Creates a new `HpackDecoder` with an explicit protocol `SETTINGS_HEADER_TABLE_SIZE` limit.
+	pub fun WithMaxTableSize(maxSize: I64) -> HpackDecoder {
+		let clamped = if maxSize >= 0 { maxSize } else { 0 }
+		HpackDecoder{
+			table: DynamicTable.New(clamped)
+			huffman: GetHuffmanCodec()
+			protocolMaxTableSize: clamped
+			maxHeaderListSize: HPACK_DEFAULT_MAX_HEADER_LIST_SIZE
+			huffScratch: List[U8].WithCapacity(128)
+		}
+	}
+
+	/// Configures the maximum uncompressed header list size in octets (RFC 9113 §6.5.2,
+	/// summing `name.Len() + value.Len() + 32` per header). Pass `0` to disable the limit.
+	pub fun SetMaxHeaderListSize(var self, limit: I64) {
+		self.maxHeaderListSize = if limit >= 0 { limit } else { 0 }
+	}
+
+	/// Returns the configured maximum uncompressed header list size in octets (`0` means unlimited).
+	pub fun MaxHeaderListSize(self) -> I64 {
+		self.maxHeaderListSize
+	}
+
+	/// Updates the protocol-level maximum allowed dynamic table size (RFC 7541 §6.3).
+	pub fun SetProtocolMaxTableSize(var self, limit: I64) {
+		let clamped = if limit >= 0 { limit } else { 0 }
+		self.protocolMaxTableSize = clamped
+		if self.table.MaxSize() > clamped {
+			self.table.SetMaxSize(clamped)
+		}
+	}
+
+	/// Returns the number of entries currently stored in the decoder's dynamic table.
+	pub fun DynamicTableLen(self) -> I64 {
+		self.table.Len()
+	}
+
+	/// Returns the current size in octets of the decoder's dynamic table.
+	pub fun DynamicTableSize(self) -> I64 {
+		self.table.Size()
+	}
+
+	/// Returns the decoder's dynamic table entries in RFC 7541 order (newest first).
+	pub fun DynamicTableEntries(self) -> List[HpackHeader] {
+		self.table.EntriesNewestFirst()
+	}
+
+	fun GetIndexed(self, index: I64) -> HpackHeader ! HpackError {
+		if index <= 0 {
+			return .Err(HpackInvalidIndexErr(index))
+		}
+		if index <= HPACK_STATIC_TABLE_LEN {
+			return .Ok(self.huffman.staticTable[index])
+		}
+		let dynIdx = index - HPACK_STATIC_TABLE_LEN
+		match self.table.Get(dynIdx) {
+			.Some(h) => .Ok(h)
+			.None => .Err(HpackInvalidIndexErr(index))
+		}
+	}
+
+	fun DecodeStringLiteralSlice(
+		var self,
+		data: Slice[U8],
+		pos: I64,
+		maxDecodedLen: I64,
+	) -> struct(String, I64) ! HpackError {
+		let n = data.Len()
+		if pos < 0 || pos >= n {
+			return .Err(.UnexpectedEof)
+		}
+		let isHuffman = (data[pos] & 0x80u8) != 0u8
+		let lenRes = try DecodePrefixIntSlice(data, pos, 7)
+		let strLen = lenRes.0
+		let start = lenRes.1
+		if strLen < 0 || strLen > n - start {
+			return .Err(.UnexpectedEof)
+		}
+		let end = start + strLen
+		if isHuffman {
+			self.huffScratch.Clear()
+			try self.huffman.DecodeSliceInto(self.huffScratch, data[start..end], maxDecodedLen)
+			let s = BytesToString(self.huffScratch)
+			self.huffScratch.Clear()
+			if self.huffScratch.Cap() > 65536 {
+				self.huffScratch = List[U8].WithCapacity(128)
+			}
+			return .Ok(.(s, end))
+		}
+		if maxDecodedLen >= 0 && strLen > maxDecodedLen {
+			return .Err(HpackLimitExceededErr(strLen, maxDecodedLen))
+		}
+		let s = if strLen == 0 {
+			""
+		} else {
+			String.FromBytes(data[start..end])
+		}
+		.Ok(.(s, end))
+	}
+
+	fun DecodeLiteralField(
+		var self,
+		block: Slice[U8],
+		pos: I64,
+		prefixBits: I64,
+		listLimit: I64,
+		decodedListSize: I64,
+	) -> struct(HpackHeader, I64) ! HpackError {
+		if listLimit > 0 && HPACK_ENTRY_OVERHEAD > listLimit - decodedListSize {
+			return .Err(HpackLimitExceededErr(decodedListSize + HPACK_ENTRY_OVERHEAD, listLimit))
+		}
+		let nameBudget = if listLimit > 0 {
+			listLimit - decodedListSize - HPACK_ENTRY_OVERHEAD
+		} else {
+			-1
+		}
+		let idxRes = try DecodePrefixIntSlice(block, pos, prefixBits)
+		var cur = idxRes.1
+		let name = if idxRes.0 == 0 {
+			let ns = try self.DecodeStringLiteralSlice(block, cur, nameBudget)
+			cur = ns.1
+			ns.0
+		} else {
+			let existing = try self.GetIndexed(idxRes.0)
+			if listLimit > 0 && existing.name.Len() > nameBudget {
+				return .Err(HpackLimitExceededErr(decodedListSize + HPACK_ENTRY_OVERHEAD + existing.name.Len(), listLimit))
+			}
+			existing.name
+		}
+		let valBudget = if listLimit > 0 {
+			nameBudget - name.Len()
+		} else {
+			-1
+		}
+		let vs = try self.DecodeStringLiteralSlice(block, cur, valBudget)
+		.Ok(.(HpackHeader.New(name, vs.0), vs.1))
+	}
+
+	/// Decodes a complete HPACK header block from a zero-copy `Slice[U8]` into its ordered list of `HpackHeader`s,
+	/// enforcing `maxHeaderListSize` and RFC 7541 §4.2 dynamic table size update bounds before allocating.
+	pub fun DecodeSlice(var self, block: Slice[U8]) -> List[HpackHeader] ! HpackError {
+		let blockLen = block.Len()
+		let initCap = if blockLen < 8 { blockLen } else { 8 }
+		let out: List[HpackHeader] = List[HpackHeader].WithCapacity(initCap)
+		let listLimit = self.maxHeaderListSize
+		let staticTable = self.huffman.staticTable
+		var decodedListSize: I64 = 0
+		var pos: I64 = 0
+		var allowTableSizeUpdate = true
+		var tableSizeUpdates: I64 = 0
+		for pos < blockLen {
+			let first = block[pos]
+			if (first & 0x80u8) != 0u8 {
+				// §6.1 Indexed Header Field Representation (1xxxxxxx)
+				allowTableSizeUpdate = false
+				let fastIdx = (first & 0x7Fu8) as I64
+				let idx = if fastIdx < 127 {
+					pos += 1
+					fastIdx
+				} else {
+					let idxRes = try DecodePrefixIntSlice(block, pos, 7)
+					pos = idxRes.1
+					idxRes.0
+				}
+				let h = if idx > 0 && idx <= HPACK_STATIC_TABLE_LEN {
+					staticTable[idx]
+				} else if idx > HPACK_STATIC_TABLE_LEN && idx - HPACK_STATIC_TABLE_LEN <= self.table.Len() {
+					self.table.entries[self.table.entries.Len() - (idx - HPACK_STATIC_TABLE_LEN)]
+				} else {
+					return .Err(HpackInvalidIndexErr(idx))
+				}
+				let entrySize = h.EntrySize()
+				if listLimit > 0 && entrySize > listLimit - decodedListSize {
+					return .Err(HpackLimitExceededErr(decodedListSize + entrySize, listLimit))
+				}
+				decodedListSize += entrySize
+				out.Push(h)
+			} else if (first & 0xC0u8) == 0x40u8 {
+				// §6.2.1 Literal Header Field with Incremental Indexing (01xxxxxx)
+				allowTableSizeUpdate = false
+				let lit = try self.DecodeLiteralField(block, pos, 6, listLimit, decodedListSize)
+				let header = lit.0
+				decodedListSize += header.EntrySize()
+				self.table.Insert(header)
+				out.Push(header)
+				pos = lit.1
+			} else if (first & 0xE0u8) == 0x20u8 {
+				// §6.3 Dynamic Table Size Update (001xxxxx)
+				if !allowTableSizeUpdate || tableSizeUpdates >= HPACK_MAX_TABLE_SIZE_UPDATES {
+					return .Err(.TableSizeUpdateNotAllowed)
+				}
+				tableSizeUpdates += 1
+				let sizeRes = try DecodePrefixIntSlice(block, pos, 5)
+				let newSize = sizeRes.0
+				if newSize > self.protocolMaxTableSize {
+					return .Err(HpackLimitExceededErr(newSize, self.protocolMaxTableSize))
+				}
+				self.table.SetMaxSize(newSize)
+				pos = sizeRes.1
+			} else {
+				// §6.2.2 Without Indexing (0000xxxx) or §6.2.3 Never Indexed (0001xxxx)
+				allowTableSizeUpdate = false
+				let lit = try self.DecodeLiteralField(block, pos, 4, listLimit, decodedListSize)
+				let header = lit.0
+				decodedListSize += header.EntrySize()
+				out.Push(header)
+				pos = lit.1
+			}
+		}
+		.Ok(out)
+	}
+
+	/// Decodes a complete HPACK header block into its ordered list of `HpackHeader`s,
+	/// enforcing `maxHeaderListSize` and RFC 7541 §4.2 dynamic table size update bounds before allocating.
+	pub fun Decode(var self, block: List[U8]) -> List[HpackHeader] ! HpackError {
+		self.DecodeSlice(block.AsSlice())
+	}
+}
